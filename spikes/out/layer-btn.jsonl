@@ -1,0 +1,5 @@
+{"ts_ms":1797020756227,"ev":"surface_created","role":"input","output":"DP-2","x":0,"y":0}
+{"ts_ms":1797020756227,"ev":"surface_created","role":"input","output":"HDMI-A-1","x":1707,"y":0}
+{"ts_ms":1797020758779,"ev":"pointer","kind":"enter","role":"input","output":"DP-2","lx":788.37,"ly":762.62,"gx":788.37,"gy":762.62,"button":0}
+{"ts_ms":1797020758779,"ev":"pointer","kind":"press","role":"input","output":"DP-2","lx":788.37,"ly":762.62,"gx":788.37,"gy":762.62,"button":272}
+{"ts_ms":1797020758792,"ev":"pointer","kind":"release","role":"input","output":"DP-2","lx":788.37,"ly":762.62,"gx":788.37,"gy":762.62,"button":272}

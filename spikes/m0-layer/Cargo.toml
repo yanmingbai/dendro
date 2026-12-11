@@ -1,0 +1,12 @@
+[package]
+name = "m0-layer"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+smithay-client-toolkit = "0.21"
+calloop = "0.14"
+wayland-client = "0.31"
+
+[workspace]

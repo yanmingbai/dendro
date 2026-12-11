@@ -1,0 +1,39 @@
+{"ts_ms":1797020241818,"ev":"devices_ready","abs":"dendro-m0-abs","rel":"dendro-m0-rel","kbd":"dendro-m0-kbd"}
+{"ts_ms":1797020242418,"ev":"slept","ms":500}
+{"ts_ms":1797020242918,"ev":"emitted","cmd":"rel","dx":800,"dy":0}
+{"ts_ms":1797020242918,"ev":"emitted","cmd":"rel","dx":800,"dy":0}
+{"ts_ms":1797020242918,"ev":"emitted","cmd":"rel","dx":800,"dy":0}
+{"ts_ms":1797020242918,"ev":"emitted","cmd":"rel","dx":800,"dy":0}
+{"ts_ms":1797020242918,"ev":"slept","ms":500}
+{"ts_ms":1797020243418,"ev":"emitted","cmd":"abs","x":16384,"y":16383}
+{"ts_ms":1797020243418,"ev":"emitted","cmd":"abs","x":16384,"y":16383}
+{"ts_ms":1797020243418,"ev":"emitted","cmd":"abs","x":16384,"y":16383}
+{"ts_ms":1797020243418,"ev":"emitted","cmd":"abs","x":16384,"y":16383}
+{"ts_ms":1797020243418,"ev":"emitted","cmd":"abs","x":16384,"y":16383}
+{"ts_ms":1797020243418,"ev":"emitted","cmd":"abs","x":16384,"y":16383}
+{"ts_ms":1797020243418,"ev":"slept","ms":300}
+{"ts_ms":1797020243718,"ev":"emitted","cmd":"abs","x":32767,"y":32767}
+{"ts_ms":1797020243718,"ev":"emitted","cmd":"abs","x":32767,"y":32767}
+{"ts_ms":1797020243718,"ev":"emitted","cmd":"abs","x":32767,"y":32767}
+{"ts_ms":1797020243718,"ev":"emitted","cmd":"abs","x":32767,"y":32767}
+{"ts_ms":1797020243718,"ev":"emitted","cmd":"abs","x":32767,"y":32767}
+{"ts_ms":1797020243718,"ev":"emitted","cmd":"abs","x":32767,"y":32767}
+{"ts_ms":1797020243718,"ev":"slept","ms":300}
+{"ts_ms":1797020244018,"ev":"emitted","cmd":"rel","dx":-800,"dy":0}
+{"ts_ms":1797020244018,"ev":"emitted","cmd":"rel","dx":-800,"dy":0}
+{"ts_ms":1797020244018,"ev":"emitted","cmd":"rel","dx":-800,"dy":0}
+{"ts_ms":1797020244018,"ev":"emitted","cmd":"rel","dx":-800,"dy":0}
+{"ts_ms":1797020244018,"ev":"emitted","cmd":"rel","dx":-800,"dy":0}
+{"ts_ms":1797020244018,"ev":"emitted","cmd":"rel","dx":-800,"dy":0}
+{"ts_ms":1797020244018,"ev":"slept","ms":500}
+{"ts_ms":1797020244518,"ev":"emitted","cmd":"abs","x":16384,"y":16383}
+{"ts_ms":1797020244518,"ev":"emitted","cmd":"abs","x":16384,"y":16383}
+{"ts_ms":1797020244518,"ev":"emitted","cmd":"abs","x":16384,"y":16383}
+{"ts_ms":1797020244518,"ev":"emitted","cmd":"abs","x":16384,"y":16383}
+{"ts_ms":1797020244518,"ev":"emitted","cmd":"abs","x":16384,"y":16383}
+{"ts_ms":1797020244518,"ev":"emitted","cmd":"abs","x":16384,"y":16383}
+{"ts_ms":1797020244518,"ev":"slept","ms":300}
+stdin closed, cleaning up
+device destroyed: dendro-m0-kbd
+device destroyed: dendro-m0-rel
+device destroyed: dendro-m0-abs

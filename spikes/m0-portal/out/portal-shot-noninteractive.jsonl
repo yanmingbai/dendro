@@ -1,0 +1,2 @@
+{"ts": 2.2, "event": "screenshot.noninteractive.called", "request": "/org/freedesktop/portal/desktop/request/1_4060/shot_1797021480861", "predicted": "/org/freedesktop/portal/desktop/request/1_4060/shot_1797021480861", "predicted_ok": true, "call_ms": 1.2}
+{"ts": 427.0, "event": "screenshot.noninteractive.response", "code": 0, "results": {"uri": "file:////tmp/screenshot-sSpEWT.png"}}

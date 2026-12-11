@@ -1,0 +1,276 @@
+//! 能力库：内容哈希版本化、当前指针、历史与回滚、容量与 Gate0（docs/03 A.1 / A.2）。
+//!
+//! 布局：`<root>/<id>/versions/<hash>.json`、`<root>/<id>/current`、`<root>/<id>/audit.jsonl`。
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use dendro_proto::{Capability, CapabilityStatus};
+use serde::Serialize;
+
+use crate::error::{Result, StoreError};
+
+/// active + shadow 上限（docs/03 A.1）。
+pub const CAPACITY_LIMIT: usize = 40;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutOutcome {
+    Stored,
+    /// 同 id 同内容哈希：幂等，不重复写。
+    Duplicate,
+}
+
+#[derive(Serialize)]
+struct AuditRec<'a> {
+    op: &'a str,
+    version: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<CapabilityStatus>,
+    at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    by: Option<&'a str>,
+}
+
+pub struct CapabilityStore {
+    root: PathBuf,
+}
+
+impl CapabilityStore {
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
+        let root = root.into();
+        fs::create_dir_all(&root)?;
+        Ok(Self { root })
+    }
+
+    fn cap_dir(&self, id: &str) -> PathBuf {
+        self.root.join(id)
+    }
+
+    fn version_dir(&self, id: &str) -> PathBuf {
+        self.cap_dir(id).join("versions")
+    }
+
+    fn current_file(&self, id: &str) -> PathBuf {
+        self.cap_dir(id).join("current")
+    }
+
+    fn audit_file(&self, id: &str) -> PathBuf {
+        self.cap_dir(id).join("audit.jsonl")
+    }
+
+    pub fn put(&mut self, cap: &Capability) -> Result<PutOutcome> {
+        let violations = cap.validate();
+        if !violations.is_empty() {
+            return Err(StoreError::invalid(format!("能力 {}", cap.id), violations));
+        }
+        let hash = cap.content_hash();
+        let version_file = self.version_dir(&cap.id).join(format!("{hash}.json"));
+        if version_file.exists() {
+            return Ok(PutOutcome::Duplicate);
+        }
+        if cap.status.counts_capacity()
+            && self
+                .current(&cap.id)
+                .map(|c| !c.status.counts_capacity())
+                .unwrap_or(true)
+            && self.capacity_used()? >= CAPACITY_LIMIT
+        {
+            return Err(StoreError::Capacity(format!(
+                "active+shadow 已达上限 {CAPACITY_LIMIT}（docs/03 A.1）"
+            )));
+        }
+        self.gate0(cap)?;
+
+        let mut stored = cap.clone();
+        stored.version = hash.clone();
+        fs::create_dir_all(self.version_dir(&cap.id))?;
+        fs::write(&version_file, serde_json::to_vec_pretty(&stored)?)?;
+        fs::write(self.current_file(&cap.id), &hash)?;
+        self.audit(
+            AuditRec {
+                op: "put",
+                version: &hash,
+                status: Some(stored.status),
+                at: Utc::now(),
+                reason: None,
+                by: None,
+            },
+            &cap.id,
+        )?;
+        Ok(PutOutcome::Stored)
+    }
+
+    /// Gate0：同 id 同哈希幂等（在上层处理）；active 能力之间意图与效果重复即拒绝。
+    fn gate0(&self, cap: &Capability) -> Result<()> {
+        if cap.status != CapabilityStatus::Active {
+            return Ok(());
+        }
+        for other_id in self.ids()? {
+            if other_id == cap.id {
+                continue;
+            }
+            let Ok(other) = self.current(&other_id) else {
+                continue;
+            };
+            if other.status != CapabilityStatus::Active {
+                continue;
+            }
+            let same_intent = other.intent.iter().any(|i| cap.intent.contains(i));
+            if same_intent && other.effects == cap.effects {
+                return Err(StoreError::Conflict(format!(
+                    "Gate0：能力 {} 与 {} 意图与效果重复",
+                    cap.id, other_id
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn get(&self, id: &str, version: &str) -> Result<Capability> {
+        let path = self.version_dir(id).join(format!("{version}.json"));
+        let bytes =
+            fs::read(&path).map_err(|_| StoreError::NotFound(format!("能力 {id}@{version}")))?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub fn current(&self, id: &str) -> Result<Capability> {
+        let pointer = fs::read_to_string(self.current_file(id))
+            .map_err(|_| StoreError::NotFound(format!("能力 {id} 无当前版本")))?;
+        self.get(id, pointer.trim())
+    }
+
+    /// 按首次写入顺序返回版本列表（来自审计日志，回滚不产生新版本）。
+    pub fn history(&self, id: &str) -> Result<Vec<String>> {
+        let text = match fs::read_to_string(self.audit_file(id)) {
+            Ok(t) => t,
+            Err(_) => return Ok(Vec::new()),
+        };
+        let mut versions: Vec<String> = Vec::new();
+        for line in text.lines() {
+            let Ok(rec) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if rec["op"] != "put" {
+                continue;
+            }
+            if let Some(v) = rec["version"].as_str() {
+                if !versions.iter().any(|x| x == v) {
+                    versions.push(v.to_string());
+                }
+            }
+        }
+        Ok(versions)
+    }
+
+    pub fn set_status(&mut self, id: &str, version: &str, status: CapabilityStatus) -> Result<()> {
+        let mut cap = self.get(id, version)?;
+        let was_counting = cap.status.counts_capacity();
+        cap.status = status;
+        let violations = cap.validate();
+        if !violations.is_empty() {
+            return Err(StoreError::invalid(
+                format!("能力 {id}@{version} 状态变更为 {status:?}"),
+                violations,
+            ));
+        }
+        if status.counts_capacity() && !was_counting && self.capacity_used()? >= CAPACITY_LIMIT {
+            return Err(StoreError::Capacity(format!(
+                "active+shadow 已达上限 {CAPACITY_LIMIT}（docs/03 A.1）"
+            )));
+        }
+        fs::write(
+            self.version_dir(id).join(format!("{version}.json")),
+            serde_json::to_vec_pretty(&cap)?,
+        )?;
+        self.audit(
+            AuditRec {
+                op: "status",
+                version,
+                status: Some(status),
+                at: Utc::now(),
+                reason: None,
+                by: None,
+            },
+            id,
+        )?;
+        Ok(())
+    }
+
+    /// 回滚当前指针到指定版本，并写审计（C.3 回滚点）。
+    pub fn rollback(
+        &mut self,
+        id: &str,
+        to_version: &str,
+        reason: &str,
+        by: &str,
+    ) -> Result<Capability> {
+        self.get(id, to_version)?;
+        fs::write(self.current_file(id), to_version)?;
+        self.audit(
+            AuditRec {
+                op: "rollback",
+                version: to_version,
+                status: None,
+                at: Utc::now(),
+                reason: Some(reason),
+                by: Some(by),
+            },
+            id,
+        )?;
+        self.get(id, to_version)
+    }
+
+    pub fn ids(&self) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                if let Some(name) = entry.file_name().to_str() {
+                    out.push(name.to_string());
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// 当前处于 active + shadow 的能力数量。
+    pub fn capacity_used(&self) -> Result<usize> {
+        let mut count = 0;
+        for id in self.ids()? {
+            if let Ok(cap) = self.current(&id) {
+                if cap.status.counts_capacity() {
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
+    }
+
+    pub fn audit_path(&self, id: &str) -> PathBuf {
+        self.audit_file(id)
+    }
+
+    fn audit(&self, rec: AuditRec<'_>, id: &str) -> Result<()> {
+        fs::create_dir_all(self.cap_dir(id))?;
+        let mut line = serde_json::to_string(&rec)?;
+        line.push('\n');
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.audit_file(id))?;
+        file.write_all(line.as_bytes())?;
+        file.flush()?;
+        Ok(())
+    }
+}
+
+impl AsRef<Path> for CapabilityStore {
+    fn as_ref(&self) -> &Path {
+        &self.root
+    }
+}

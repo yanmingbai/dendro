@@ -1,0 +1,18 @@
+[package]
+name = "dendro-proto"
+description = "年轮契约数据类型：能力 / 通道 / 提案 / 权限 / trace 事件 / 基准集"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+uuid.workspace = true

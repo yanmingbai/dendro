@@ -1,0 +1,9 @@
+{"ts": 3.9, "event": "cast.create.called", "request": "/org/freedesktop/portal/desktop/request/1_4089/cs_1797021654342", "predicted": "/org/freedesktop/portal/desktop/request/1_4089/cs_1797021654342", "predicted_ok": true, "call_ms": 2.8}
+{"ts": 5.3, "event": "cast.create.response", "code": 0, "results": {"session_handle": "/org/freedesktop/portal/desktop/session/1_4089/sess_1797021654342"}}
+{"ts": 5.3, "event": "cast.session", "session": "/org/freedesktop/portal/desktop/session/1_4089/sess_1797021654342", "predicted_ok": true}
+{"ts": 6.3, "event": "cast.select.called", "request": "/org/freedesktop/portal/desktop/request/1_4089/ss_1797021654348", "predicted": "/org/freedesktop/portal/desktop/request/1_4089/ss_1797021654348", "predicted_ok": true, "call_ms": 0.9}
+{"ts": 6.7, "event": "cast.select.response", "code": 0, "results": {}}
+{"ts": 7.3, "event": "cast.start.called", "request": "/org/freedesktop/portal/desktop/request/1_4089/st_1797021654349", "predicted": "/org/freedesktop/portal/desktop/request/1_4089/st_1797021654349", "predicted_ok": true, "call_ms": 0.5}
+{"ts": 8024.1, "event": "cast.start.response", "code": 0, "results": {"streams": [[77, {"position": [1707, 0], "size": [1920, 1080], "source_type": 1, "mapping_id": "HDMI-A-1"}]], "restore_token": "<redacted>"}}
+{"ts": 8024.2, "event": "cast.streams", "restore_token": "<redacted>", "count": 1, "items": [{"node_id": 77, "props": {"position": [1707, 0], "size": [1920, 1080], "source_type": 1, "mapping_id": "HDMI-A-1"}}]}
+{"ts": 8025.8, "event": "session.closed", "path": "/org/freedesktop/portal/desktop/session/1_4089/sess_1797021654342"}

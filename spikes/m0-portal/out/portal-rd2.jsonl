@@ -1,0 +1,10 @@
+{"ts": 2.8, "event": "rd.create.called", "request": "/org/freedesktop/portal/desktop/request/1_4149/rdc_1797021816999", "predicted": "/org/freedesktop/portal/desktop/request/1_4149/rdc_1797021816999", "predicted_ok": true, "call_ms": 2.1}
+{"ts": 4.2, "event": "rd.create.response", "code": 0, "results": {"session_handle": "/org/freedesktop/portal/desktop/session/1_4149/rds_1797021816999"}}
+{"ts": 4.2, "event": "rd.session", "session": "/org/freedesktop/portal/desktop/session/1_4149/rds_1797021816999"}
+{"ts": 5.0, "event": "rd.select.called", "request": "/org/freedesktop/portal/desktop/request/1_4149/rdd_1797021817003", "predicted": "/org/freedesktop/portal/desktop/request/1_4149/rdd_1797021817003", "predicted_ok": true, "call_ms": 0.7}
+{"ts": 5.4, "event": "rd.select.response", "code": 0, "results": {}}
+{"ts": 6.0, "event": "rd.start.called", "request": "/org/freedesktop/portal/desktop/request/1_4149/rds2_1797021817004", "predicted": "/org/freedesktop/portal/desktop/request/1_4149/rds2_1797021817004", "predicted_ok": true, "call_ms": 0.5}
+{"ts": 2968.4, "event": "rd.start.response", "code": 0, "results": {"devices": 3, "clipboard_enabled": false, "streams": []}}
+{"ts": 2968.5, "event": "rd.start_results", "devices": 3, "restore_token": null}
+{"ts": 2969.4, "event": "rd.eis_fd", "idx": 0, "fd": 8, "is_socket": true, "mode": "0o140777"}
+{"ts": 2969.8, "event": "session.closed", "path": "/org/freedesktop/portal/desktop/session/1_4149/rds_1797021816999"}

@@ -1,0 +1,11 @@
+{"ts_ms":1797020438747,"ev":"devices_ready","abs":"dendro-m0-abs","rel":"dendro-m0-rel","kbd":"dendro-m0-kbd"}
+{"ts_ms":1797020441063,"ev":"emitted","cmd":"rel","dx":-3000,"dy":-3000}
+{"ts_ms":1797020441772,"ev":"emitted","cmd":"abs","x":32767,"y":32767}
+{"ts_ms":1797020442481,"ev":"emitted","cmd":"abs","x":16384,"y":16383}
+{"ts_ms":1797020443191,"ev":"emitted","cmd":"rel","dx":2400,"dy":0}
+{"ts_ms":1797020444101,"ev":"emitted","cmd":"abs","x":16384,"y":16383}
+{"ts_ms":1797020444809,"ev":"emitted","cmd":"abs","x":32767,"y":32767}
+{"ts_ms":1797020445518,"ev":"emitted","cmd":"abs","x":6553,"y":6553}
+{"ts_ms":1797020446228,"ev":"emitted","cmd":"abs","x":0,"y":16383}
+{"ts_ms":1797020446938,"ev":"emitted","cmd":"rel","dx":-2400,"dy":0}
+{"ts_ms":1797020447847,"ev":"emitted","cmd":"abs","x":16384,"y":16383}

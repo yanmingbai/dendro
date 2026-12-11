@@ -1,0 +1,9 @@
+{"ts_ms":1797021242338,"ev":"surface_created","role":"catcher","output":"DP-2","x":0,"y":0}
+{"ts_ms":1797021242339,"ev":"surface_created","role":"shield","output":"DP-2","x":0,"y":0}
+{"ts_ms":1797021242339,"ev":"surface_created","role":"catcher","output":"HDMI-A-1","x":1707,"y":0}
+{"ts_ms":1797021242339,"ev":"surface_created","role":"shield","output":"HDMI-A-1","x":1707,"y":0}
+{"ts_ms":1797021243843,"ev":"pointer","kind":"enter","role":"catcher","output":"DP-2","lx":852.77,"ly":57.92,"gx":852.77,"gy":57.92,"button":0}
+{"ts_ms":1797021243843,"ev":"pointer","kind":"motion","role":"catcher","output":"DP-2","lx":0.00,"ly":0.00,"gx":0.00,"gy":0.00,"button":0}
+{"ts_ms":1797021245053,"ev":"pointer","kind":"motion","role":"catcher","output":"DP-2","lx":500.04,"ly":699.96,"gx":500.04,"gy":699.96,"button":0}
+{"ts_ms":1797021245908,"ev":"pointer","kind":"press","role":"catcher","output":"DP-2","lx":500.04,"ly":699.96,"gx":500.04,"gy":699.96,"button":272}
+{"ts_ms":1797021245921,"ev":"pointer","kind":"release","role":"catcher","output":"DP-2","lx":500.04,"ly":699.96,"gx":500.04,"gy":699.96,"button":272}

@@ -1,0 +1,3 @@
+{"ts": 1.0, "event": "props", "iface": "org.freedesktop.portal.Screenshot", "version": 2}
+{"ts": 1.5, "event": "props", "iface": "org.freedesktop.portal.ScreenCast", "AvailableSourceTypes": 3, "AvailableCursorModes": 7, "version": 5}
+{"ts": 1.9, "event": "props", "iface": "org.freedesktop.portal.RemoteDesktop", "AvailableDeviceTypes": 7, "version": 2}

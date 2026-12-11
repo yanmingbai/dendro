@@ -1,0 +1,19 @@
+[package]
+name = "dendro-store"
+description = "年轮存储：append-only trace、能力库、提案库、基准集"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+dendro-proto = { path = "../dendro-proto" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+uuid.workspace = true

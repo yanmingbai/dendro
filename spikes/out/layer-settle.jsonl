@@ -1,0 +1,4 @@
+{"ts_ms":1797020687699,"ev":"surface_created","role":"input","output":"DP-2","x":0,"y":0}
+{"ts_ms":1797020687699,"ev":"surface_created","role":"input","output":"HDMI-A-1","x":1707,"y":0}
+{"ts_ms":1797020689203,"ev":"pointer","kind":"enter","role":"input","output":"DP-2","lx":209.99,"ly":109.01,"gx":209.99,"gy":109.01,"button":0}
+{"ts_ms":1797020689203,"ev":"pointer","kind":"motion","role":"input","output":"DP-2","lx":0.00,"ly":0.00,"gx":0.00,"gy":0.00,"button":0}

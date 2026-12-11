@@ -1,0 +1,3 @@
+{"ts": 1.7, "event": "screenshot.called", "interactive": true, "request": "/org/freedesktop/portal/desktop/request/1_4041/shot_1797021347339"}
+{"ts": 5003.4, "event": "screenshot.timeout", "interactive": true, "timeout_s": 5.0}
+{"ts": 5004.8, "event": "request.close_err", "path": "/org/freedesktop/portal/desktop/request/1_4041/shot_1797021347339", "err": "g-dbus-error-quark: GDBus.Error:org.freedesktop.DBus.Error.UnknownMethod: No such interface “org.freedesktop.portal.Request” on object at path /org/freedesktop/portal/desktop (19)"}

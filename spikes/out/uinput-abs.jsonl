@@ -1,0 +1,25 @@
+{"ts_ms":1797020164025,"ev":"devices_ready","abs":"dendro-m0-abs","rel":"dendro-m0-rel","kbd":"dendro-m0-kbd"}
+{"ts_ms":1797020164625,"ev":"slept","ms":800}
+{"ts_ms":1797020165425,"ev":"emitted","cmd":"abs","x":0,"y":0}
+{"ts_ms":1797020165425,"ev":"slept","ms":400}
+{"ts_ms":1797020165825,"ev":"emitted","cmd":"abs","x":16383,"y":16383}
+{"ts_ms":1797020165825,"ev":"slept","ms":400}
+{"ts_ms":1797020166225,"ev":"emitted","cmd":"abs","x":32767,"y":32767}
+{"ts_ms":1797020166226,"ev":"slept","ms":400}
+{"ts_ms":1797020166626,"ev":"emitted","cmd":"abs","x":0,"y":32767}
+{"ts_ms":1797020166626,"ev":"slept","ms":400}
+{"ts_ms":1797020167026,"ev":"emitted","cmd":"abs","x":32767,"y":0}
+{"ts_ms":1797020167026,"ev":"slept","ms":400}
+{"ts_ms":1797020167426,"ev":"emitted","cmd":"abs","x":8192,"y":4096}
+{"ts_ms":1797020167426,"ev":"slept","ms":400}
+{"ts_ms":1797020167826,"ev":"emitted","cmd":"down","button":272}
+{"ts_ms":1797020167826,"ev":"slept","ms":120}
+{"ts_ms":1797020167946,"ev":"emitted","cmd":"up","button":272}
+{"ts_ms":1797020167946,"ev":"slept","ms":400}
+{"ts_ms":1797020168346,"ev":"emitted","cmd":"rel","dx":50,"dy":20}
+{"ts_ms":1797020168346,"ev":"slept","ms":400}
+{"ts_ms":1797020168746,"ev":"emitted","cmd":"abs","x":100,"y":100}
+stdin closed, cleaning up
+device destroyed: dendro-m0-kbd
+device destroyed: dendro-m0-rel
+device destroyed: dendro-m0-abs
