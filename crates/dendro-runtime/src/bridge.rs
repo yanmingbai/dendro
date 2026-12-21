@@ -70,6 +70,10 @@ pub fn view_from_spec(spec: &ToolSpec) -> ToolMetadataView {
 }
 
 /// 统一打分核心（H.6 口径，零 tool_id 特判）：返回 (score, reasons)。
+///
+/// v2.10 修正：**零相关 = 零分**。`deterministic`(+5) 与 `direct_matcher`(+3) 只是
+/// 已命中（id / tag / summary / hint 任一）之后的 tie-breaker 加权，不作为白拿基础分；
+/// id/tag/summary/hint 全未命中的候选必得 0 分被过滤，不得凭属性挤掉弱命中的静态条目。
 pub fn score_view(
     view: &ToolMetadataView,
     q_tokens: &HashSet<String>,
@@ -133,6 +137,9 @@ pub fn score_view(
     if hint_hits > 0 {
         score += (2 * hint_hits).min(4);
         reasons.push(format!("input_hint 词元重叠 ×{hint_hits}"));
+    }
+    if score == 0 {
+        return (0, Vec::new());
     }
     if view.deterministic {
         score += 5;

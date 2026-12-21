@@ -20,6 +20,7 @@ pub mod probe;
 pub mod review;
 pub mod self_model;
 pub mod step;
+pub mod tiering;
 pub mod tools_import;
 mod trace_sink;
 
@@ -48,9 +49,14 @@ pub use friction::{
 pub use probe::{ProbeOutcome, ProbeRunner, ProbeVerdict};
 pub use review::{proposal_from_candidate, LedgerOutcome, PendingItem, ProposalLedger, Reviewer};
 pub use self_model::{
-    DerivationReport, FactCycleStats, L4CallStats, SelfModelBuilder, WindowSpec, MIN_SAMPLES,
+    DerivationReport, FactCycleStats, L4CallStats, SelfModelBuilder, ToolUsageStats, WindowSpec,
+    MIN_SAMPLES,
 };
 pub use step::{ReasoningStep, StepReport, StepVerdict};
+pub use tiering::{
+    compute_tier_transitions, record_transitions, CapabilityHeat, CapabilityTier, TierPolicy,
+    TierTransition, WindowStat,
+};
 pub use tools_import::{adapt_entry, import_json, ImportStats, RejectedEntry};
 // H.6：委派留痕参数需要跨 crate 构造 TraceSink，升为公开 API。
 pub use trace_sink::TraceSink;

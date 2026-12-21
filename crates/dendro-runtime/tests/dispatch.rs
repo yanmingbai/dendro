@@ -616,3 +616,45 @@ fn direct_path_is_isolated_from_registry_entries() {
     assert!(hit.ok && hit.output.starts_with("ba7816bf"));
     assert_eq!(dispatch.executed_calls(), 1);
 }
+
+// ---------------------------------------------------------------------------
+// v2.10 任务 1：零相关不加基础分 —— 内置工具不得凭 deterministic+direct 白拿 8 分
+// ---------------------------------------------------------------------------
+
+#[test]
+fn zero_relevance_tools_get_no_baseline_boost() {
+    let dir = tempdir().unwrap();
+    let registry = prefctl_like_registry(dir.path());
+    let dispatch = ToolDispatch::with_builtins();
+
+    // 查询只与 cli-ncdu 的 purpose 弱命中（summary 词元重叠），三个内置工具零命中
+    let cands = find_candidates("磁盘空间占用浏览", &dispatch, Some(&registry), 5);
+    assert!(
+        cands.iter().any(|c| c.tool_id == "cli-ncdu"),
+        "弱命中的静态条目必须出现在候选: {cands:?}"
+    );
+    for builtin in ["tool.math.eval", "tool.time.diff", "tool.text.sha256"] {
+        assert!(
+            !cands.iter().any(|c| c.tool_id == builtin),
+            "{builtin} 与查询零相关，不得凭属性分（+5/+3）进入候选: {cands:?}"
+        );
+    }
+    // 打分核心直接断言：零相关 = 0 分，即便属性齐全
+    let spec = dispatch.spec("tool.math.eval").expect("内置在表");
+    let view = dendro_runtime::view_from_spec(spec);
+    let q_tokens: std::collections::HashSet<String> =
+        dendro_runtime::finder::tokenize("磁盘空间占用浏览")
+            .into_iter()
+            .collect();
+    let (score, reasons) = dendro_runtime::score_view(&view, &q_tokens, "磁盘空间占用浏览");
+    assert_eq!(score, 0, "零相关强制 0 分（reasons={reasons:?}）");
+    assert!(reasons.is_empty());
+
+    // 命中后加权仍在：查询含 sha256 → 基础分 > 0 且 deterministic 加分保留
+    let cands = find_candidates("用 sha256 算文本哈希", &dispatch, Some(&registry), 5);
+    let sha = cands
+        .iter()
+        .find(|c| c.tool_id == "tool.text.sha256")
+        .expect("命中查询词元的内置工具仍在候选");
+    assert!(sha.executable && sha.score > 0);
+}

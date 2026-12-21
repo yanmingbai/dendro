@@ -47,6 +47,32 @@ pub struct FactCycleStats {
     pub pass_ratio: Option<f64>,
 }
 
+/// 工具调用实际使用精度（v2.10，docs/03 E.2 口径）：纯窗口计数，保留分子/分母供复算。
+///
+/// 成功 = `step.act(channel="dispatch")` 且 status=ok；失败/拒绝 = `error(class` 以 `tool.` 开头)。
+/// `friction.detected` 不重复计负（H.6.1 对同一次拒绝成对写 error + friction，计两次会失真）。
+/// 零样本 → `accuracy=None`（E.2：不填 0/1 冒充真实值）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolUsageStats {
+    pub success: u64,
+    pub failure: u64,
+}
+
+impl ToolUsageStats {
+    pub fn total(&self) -> u64 {
+        self.success + self.failure
+    }
+
+    pub fn accuracy(&self) -> Option<f64> {
+        let total = self.total();
+        if total == 0 {
+            None
+        } else {
+            Some(self.success as f64 / total as f64)
+        }
+    }
+}
+
 /// L4 单后端调用计量（从 `idea.logged` 的 content_redacted 前缀解析）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct L4CallStats {
@@ -70,6 +96,8 @@ pub struct DerivationReport {
     pub l4_unparsed: usize,
     /// `error.class` 分布（按 class 升序）。
     pub error_classes: Vec<(String, usize)>,
+    /// 窗口内工具调用实际使用精度的分子/分母（v2.10，供复算）。
+    pub tool_usage: ToolUsageStats,
     /// 窗口总样本是否达到 `MIN_SAMPLES`。
     pub sample_sufficient: bool,
 }
@@ -131,11 +159,19 @@ impl SelfModelBuilder {
         let mut l4_unparsed = 0usize;
         let mut corruptions: Vec<Corruption> = Vec::new();
         let mut fact_cycle = FactCycleStats::default();
+        let mut tool_usage = ToolUsageStats::default();
 
         for ev in &events {
             *tag_counts.entry(ev.kind.tag()).or_insert(0) += 1;
             match &ev.kind {
                 EventKind::StepAct(d) => {
+                    if d.channel == "dispatch" {
+                        if d.status == StepStatus::Ok {
+                            tool_usage.success += 1;
+                        } else {
+                            tool_usage.failure += 1;
+                        }
+                    }
                     // 能力统计：capability_ref 无 @version 的事件跳过（不脑补版本号）
                     if let Some((id, version)) = d.capability.split_once('@') {
                         if !id.is_empty() && !version.is_empty() {
@@ -190,6 +226,9 @@ impl SelfModelBuilder {
                 }
                 EventKind::Error(d) => {
                     *error_classes.entry(d.class.as_str()).or_insert(0) += 1;
+                    if d.class.starts_with("tool.") {
+                        tool_usage.failure += 1;
+                    }
                     if d.class == "output.hallucinated_premise" || d.class == "output.invalid" {
                         corruptions.push(Corruption {
                             capability_id: "l4.output".into(),
@@ -259,8 +298,9 @@ impl SelfModelBuilder {
             .into_iter()
             .map(|(label, n)| CoverageGap {
                 intent_cluster: format!("friction.{label}"),
-                // 现有 trace 无「实际使用精度」数据，留空不脑补（docs/03 E.2）
-                actual_usage_accuracy: None,
+                // v2.10：窗口级工具调用实际使用精度（分子/分母见 DerivationReport.tool_usage）；
+                // 零样本保持显式 None，不填 0/1 冒充真实值（docs/03 E.2）。
+                actual_usage_accuracy: tool_usage.accuracy(),
                 sample_n: n,
                 insufficient: n < MIN_SAMPLES,
             })
@@ -318,6 +358,7 @@ impl SelfModelBuilder {
                 .into_iter()
                 .map(|(c, n)| (c.to_string(), n))
                 .collect(),
+            tool_usage,
             sample_sufficient: (total_events as u64) >= MIN_SAMPLES,
         })
     }

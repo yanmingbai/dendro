@@ -495,3 +495,127 @@ fn explicit_window_bounds_filter_events() {
     assert_eq!(report.model.derived_at, ts(10));
     assert!(report.error_classes.is_empty(), "error 事件都在窗口外");
 }
+
+// ---------------------------------------------------------------------------
+// v2.10 任务 2：actual_usage_accuracy 确定性数据源（dispatch step.act vs error(tool.*)）
+// ---------------------------------------------------------------------------
+
+fn tool_error(id: &str, i: i64, class: &str) -> TraceEvent {
+    ev(
+        id,
+        i,
+        EventKind::Error(ErrorData {
+            class: class.into(),
+            message: format!("{class} 触发"),
+            blame: Blame::Step,
+            failure_class: FailureClass::MissingTool,
+            loss_est_ms: 0,
+            loss_est_tokens: 0,
+        }),
+    )
+}
+
+#[test]
+fn tool_usage_accuracy_counts_dispatch_success_over_dispatch_plus_tool_errors() {
+    let dir = tempdir().unwrap();
+    let mut events = vec![
+        // 分母内成功：dispatch 通道 step.act ×3（其中 1 条 status=failed 计失败）
+        ev(
+            "t01",
+            1,
+            step_act("tool.math.eval", "dispatch", true, 0, Some(0), false),
+        ),
+        ev(
+            "t02",
+            2,
+            step_act("tool.time.diff", "dispatch", true, 1, Some(0), false),
+        ),
+        ev(
+            "t03",
+            3,
+            step_act("tool.text.sha256", "dispatch", false, 1, Some(0), false),
+        ),
+        // 失败/拒绝：error(class 以 tool. 开头) ×2
+        tool_error("t04", 4, "tool.handler_error"),
+        tool_error("t05", 5, "tool.unknown_target"),
+        // 干扰项：非 dispatch 通道 step.act 与非 tool. 错误一律不计
+        ev(
+            "t06",
+            6,
+            step_act("demo-task@v1", "cli", true, 9, None, false),
+        ),
+        tool_error("t07", 7, "budget.exceeded"),
+        // 摩擦只贡献缺口样本数，不重复计负
+        ev(
+            "t08",
+            8,
+            EventKind::FrictionDetected(FrictionDetectedData {
+                friction_type: FrictionType::MissingPrimitive,
+                wanted: "ncdu".into(),
+                workaround_cost: None,
+                frequency: None,
+                feasible_path: None,
+                tier_feasible: None,
+                step_id: None,
+            }),
+        ),
+    ];
+    write_trace(&dir.path().join("trace.jsonl"), &events);
+    let trace = TraceStore::open(dir.path().join("trace.jsonl")).unwrap();
+    let report = SelfModelBuilder::new()
+        .derive(&trace, &WindowSpec::full_range("self.toolusage"))
+        .unwrap();
+
+    // 分子/分母保留供复算：success=2（t01,t02），failure=3（t03 + 两条 tool.* error）
+    assert_eq!(report.tool_usage.success, 2);
+    assert_eq!(report.tool_usage.failure, 3);
+    assert_eq!(report.tool_usage.total(), 5);
+    let acc = report.tool_usage.accuracy().expect("有样本必须给出比率");
+    assert!((acc - 0.4).abs() < 1e-12, "{acc}");
+
+    // 写入 SelfModel 对应统计字段（E.2 口径 = 实际使用精度）
+    assert_eq!(report.model.coverage_gaps.len(), 1);
+    let gap = &report.model.coverage_gaps[0];
+    assert_eq!(gap.intent_cluster, "friction.missing_primitive");
+    assert_eq!(gap.sample_n, 1, "friction 不重复计入分母");
+    assert_eq!(gap.actual_usage_accuracy, Some(acc));
+    assert!(report.model.validate().is_empty());
+
+    // 确定性：同 trace 同窗口重导逐字节一致
+    events.sort_by_key(|e| e.event_id.clone());
+    let r2 = SelfModelBuilder::new()
+        .derive(&trace, &WindowSpec::full_range("self.toolusage"))
+        .unwrap();
+    assert_eq!(r2.tool_usage, report.tool_usage);
+    assert_eq!(r2.model, report.model);
+}
+
+#[test]
+fn tool_usage_accuracy_stays_explicit_none_without_samples() {
+    let dir = tempdir().unwrap();
+    // 只有摩擦事件：零工具调用样本 → 显式 None，绝不填 0.0/1.0 冒充真实值
+    let events = vec![ev(
+        "u01",
+        1,
+        EventKind::FrictionDetected(FrictionDetectedData {
+            friction_type: FrictionType::ManualWorkaround,
+            wanted: "手动复制".into(),
+            workaround_cost: None,
+            frequency: None,
+            feasible_path: None,
+            tier_feasible: None,
+            step_id: None,
+        }),
+    )];
+    write_trace(&dir.path().join("trace.jsonl"), &events);
+    let trace = TraceStore::open(dir.path().join("trace.jsonl")).unwrap();
+    let report = SelfModelBuilder::new()
+        .derive(&trace, &WindowSpec::full_range("self.nosamples"))
+        .unwrap();
+
+    assert_eq!(report.tool_usage.total(), 0);
+    assert_eq!(report.tool_usage.accuracy(), None);
+    assert_eq!(report.model.coverage_gaps[0].actual_usage_accuracy, None);
+    assert!(report.model.coverage_gaps[0].insufficient);
+    assert!(report.model.validate().is_empty());
+}
