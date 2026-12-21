@@ -10,6 +10,7 @@ use dendro_proto::{
 use dendro_store::ToolRegistry;
 use serde_json::{json, Value};
 
+use crate::bridge::{project_registry_entry, score_view, view_from_spec, ToolMetadataView};
 use crate::dispatch::{ToolCallRequest, ToolCallResult, ToolDispatch};
 use crate::friction::sanitize;
 use crate::trace_sink::TraceSink;
@@ -30,6 +31,8 @@ pub struct CandidateTool {
     pub score: i32,
     pub reasons: Vec<String>,
     pub source: CandidateSource,
+    /// H.6.1：可被发现 ≠ 允许执行——仅 `ToolDispatch` 编译期注册的 handler 为 true。
+    pub executable: bool,
 }
 
 /// 无分词器依赖的确定性切词：ASCII 连续字母数字为词；CJK 连续段产单字 + 相邻二元组。
@@ -69,7 +72,9 @@ fn is_cjk(c: char) -> bool {
     matches!(c, '\u{4e00}'..='\u{9fff}')
 }
 
-/// 打分式候选发现（H.6 口径，无 tool_id 分支）：分数降序、同分 tool_id 升序，截断 top_k。
+/// 打分式候选发现（H.6 + H.6.1 口径，无 tool_id 分支）：dispatch 表项与 registry 静态条目
+/// 共用 `bridge::score_view` 统一核心；同 `tool_id` 只保留 Dispatch（可执行）版本；
+/// 排序 = 分数降序 → 同分 executable 优先 → tool_id 升序，截断 top_k。
 pub fn find_candidates(
     query: &str,
     dispatch: &ToolDispatch,
@@ -81,123 +86,23 @@ pub fn find_candidates(
     let mut candidates = Vec::new();
 
     for spec in dispatch.specs() {
-        let mut score = 0i32;
-        let mut reasons: Vec<String> = Vec::new();
-        let id_lower = spec.tool_id.to_lowercase();
-
-        if q_lower.contains(&id_lower) {
-            score += 100;
-            reasons.push(format!("query 全含 tool_id `{}`", spec.tool_id));
-        }
-        let id_hits: Vec<&str> = id_lower
-            .split(['.', '-', '_'])
-            .filter(|w| w.chars().count() >= 3 && q_tokens.contains(*w))
-            .collect();
-        if !id_hits.is_empty() {
-            score += 40;
-            reasons.push(format!("id 词元命中: {}", id_hits.join(",")));
-        }
-        let tag_exact: Vec<&str> = spec
-            .tags
-            .iter()
-            .map(String::as_str)
-            .filter(|t| q_tokens.contains(&t.to_lowercase()))
-            .collect();
-        if !tag_exact.is_empty() {
-            score += 15 * tag_exact.len() as i32;
-            reasons.push(format!("tag 精确命中: {}", tag_exact.join(",")));
-        }
-        let tag_sub: Vec<&str> = spec
-            .tags
-            .iter()
-            .map(String::as_str)
-            .filter(|t| {
-                !t.is_empty()
-                    && !tag_exact.contains(t)
-                    && t.chars().count() >= 2
-                    && q_lower.contains(&t.to_lowercase())
-            })
-            .collect();
-        if !tag_sub.is_empty() {
-            score += 8 * tag_sub.len() as i32;
-            reasons.push(format!("tag 子串命中: {}", tag_sub.join(",")));
-        }
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let summary_hits = tokenize(&spec.summary)
-            .into_iter()
-            .filter(|w| q_tokens.contains(w) && w.chars().count() >= 2 && seen.insert(w.clone()))
-            .count() as i32;
-        if summary_hits > 0 {
-            score += (3 * summary_hits).min(12);
-            reasons.push(format!("summary 词元重叠 ×{summary_hits}"));
-        }
-        let mut seen_hint: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let hint_hits = tokenize(&spec.input_hint)
-            .into_iter()
-            .filter(|w| {
-                q_tokens.contains(w) && w.chars().count() >= 3 && seen_hint.insert(w.clone())
-            })
-            .count() as i32;
-        if hint_hits > 0 {
-            score += (2 * hint_hits).min(4);
-            reasons.push(format!("input_hint 词元重叠 ×{hint_hits}"));
-        }
-        if spec.deterministic {
-            score += 5;
-            reasons.push("确定性工具（结果可复算）".into());
-        }
-        if spec.direct_matcher.is_some() {
-            score += 3;
-            reasons.push("支持零 token 直通".into());
-        }
+        let view = view_from_spec(spec);
+        let (score, reasons) = score_view(&view, &q_tokens, &q_lower);
         if score > 0 {
-            candidates.push(CandidateTool {
-                tool_id: spec.tool_id.clone(),
-                summary: spec.summary.clone(),
-                score,
-                reasons,
-                source: CandidateSource::Dispatch,
-            });
+            candidates.push(candidate_from_view(view, score, reasons));
         }
     }
 
     if let Some(reg) = registry {
         for entry in reg.list() {
-            let mut score = 0i32;
-            let mut reasons: Vec<String> = Vec::new();
-            let id_lower = entry.id.to_lowercase();
-            let id_hits: Vec<&str> = id_lower
-                .split(['.', '-', '_'])
-                .filter(|w| w.chars().count() >= 3 && q_tokens.contains(*w))
-                .collect();
-            if !id_hits.is_empty() {
-                score += (10 * id_hits.len() as i32).min(20);
-                reasons.push(format!("registry id 词元命中: {}", id_hits.join(",")));
+            let view = project_registry_entry(entry);
+            // 合并去重（H.6.1）：该 tool_id 已在可执行白名单 → 静态投影不再出现
+            if dispatch.spec(&view.tool_id).is_some() {
+                continue;
             }
-            if let Some(purpose) = &entry.purpose {
-                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-                let hits = tokenize(purpose)
-                    .into_iter()
-                    .filter(|w| {
-                        q_tokens.contains(w) && w.chars().count() >= 2 && seen.insert(w.clone())
-                    })
-                    .count() as i32;
-                if hits > 0 {
-                    score += (5 * hits).min(15);
-                    reasons.push(format!("purpose 词元重叠 ×{hits}"));
-                }
-            }
+            let (score, reasons) = score_view(&view, &q_tokens, &q_lower);
             if score > 0 {
-                candidates.push(CandidateTool {
-                    tool_id: entry.id.clone(),
-                    summary: entry
-                        .purpose
-                        .clone()
-                        .unwrap_or_else(|| format!("{} 提供的静态工具", entry.provider)),
-                    score,
-                    reasons,
-                    source: CandidateSource::Registry,
-                });
+                candidates.push(candidate_from_view(view, score, reasons));
             }
         }
     }
@@ -205,10 +110,26 @@ pub fn find_candidates(
     candidates.sort_by(|a, b| {
         b.score
             .cmp(&a.score)
+            .then_with(|| b.executable.cmp(&a.executable))
             .then_with(|| a.tool_id.cmp(&b.tool_id))
     });
     candidates.truncate(top_k);
     candidates
+}
+
+fn candidate_from_view(view: ToolMetadataView, score: i32, reasons: Vec<String>) -> CandidateTool {
+    CandidateTool {
+        tool_id: view.tool_id.clone(),
+        summary: view.summary,
+        score,
+        reasons,
+        source: if view.executable {
+            CandidateSource::Dispatch
+        } else {
+            CandidateSource::Registry
+        },
+        executable: view.executable,
+    }
 }
 
 /// 前置直通（H.6-1）：当且仅当**唯一** direct_matcher 命中才执行；零命中/歧义 → None 回落，不拦正常路径。
@@ -247,6 +168,34 @@ pub struct DispatchOutcome {
     pub result: Option<ToolCallResult>,
     pub reject_reason: Option<String>,
     pub trace_event_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RejectReason {
+    pub tool_id: String,
+    pub message: String,
+}
+
+/// 唯一执行闸门（H.6.1）：只有 `ToolDispatch` 编译期注册的 handler 允许执行。
+/// registry 命中只细化拒绝理由（区分「已登记未白名单」与「完全未知」），**不改变 fail-closed 结论**。
+pub fn resolve_dispatch_permission(
+    tool_id: &str,
+    dispatch: &ToolDispatch,
+) -> std::result::Result<(), RejectReason> {
+    if dispatch.spec(tool_id).is_some() {
+        return Ok(());
+    }
+    let message = if dispatch.in_registry_hint(tool_id) {
+        format!(
+            "工具 `{tool_id}` 已登记于静态清单 ToolRegistry，但未加入 ToolDispatch 可执行白名单，拒绝执行"
+        )
+    } else {
+        format!("未登记工具 `{tool_id}`，fail-closed 拒绝执行（不编造结果）")
+    };
+    Err(RejectReason {
+        tool_id: tool_id.to_string(),
+        message,
+    })
 }
 
 /// 后置委派（H.6-2）：Accepted 候选 `kind == "tool_call"` 时按 target 执行；
@@ -300,20 +249,19 @@ pub fn dispatch_from_proposal(
         }
     };
 
-    if dispatch.spec(&target).is_none() {
-        let reason = format!("未登记工具 `{target}`，fail-closed 拒绝执行（不编造结果）");
+    if let Err(rej) = resolve_dispatch_permission(&target, dispatch) {
         let mut ids = Vec::new();
         if let Some(sink) = trace.as_mut() {
             if let Ok(id) = record_error(
                 sink,
                 &target,
                 "tool.unknown_target",
-                &reason,
+                &rej.message,
                 FailureClass::MissingTool,
             ) {
                 ids.push(id);
             }
-            if let Ok(id) = record_friction(sink, &target, &reason) {
+            if let Ok(id) = record_friction(sink, &target, &rej.message) {
                 ids.push(id);
             }
         }
@@ -321,7 +269,7 @@ pub fn dispatch_from_proposal(
             status: DispatchStatus::Rejected,
             tool_id: Some(target),
             result: None,
-            reject_reason: Some(reason),
+            reject_reason: Some(rej.message),
             trace_event_ids: ids,
         };
     }

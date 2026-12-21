@@ -4,10 +4,11 @@
 //! 处理器是编译期注册的纯进程函数（严禁 eval 任意 Shell / 任意代码）；
 //! 每次 `call` 受 K1 `AbortHandle` 与（可选）K3 `BudgetGuard` 管控。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use chrono::Datelike;
+use dendro_store::ToolRegistry;
 use serde_json::{json, Value};
 
 use crate::abort::AbortHandle;
@@ -55,6 +56,8 @@ pub struct ToolDispatch {
     abort: AbortHandle,
     budget: Option<BudgetGuard>,
     executed_calls: u64,
+    /// H.6.1：ToolRegistry 的只读 id 快照，仅用于细化拒绝理由，不构成任何执行许可。
+    registry_hint: BTreeSet<String>,
 }
 
 impl ToolDispatch {
@@ -151,6 +154,16 @@ impl ToolDispatch {
 
     pub fn set_budget(&mut self, guard: BudgetGuard) {
         self.budget = Some(guard);
+    }
+
+    /// 载入 G 节静态清单的 id 快照（只读提示），返回快照条数。
+    pub fn load_registry_hint(&mut self, registry: &ToolRegistry) -> usize {
+        self.registry_hint = registry.ids().into_iter().collect();
+        self.registry_hint.len()
+    }
+
+    pub fn in_registry_hint(&self, tool_id: &str) -> bool {
+        self.registry_hint.contains(tool_id)
     }
 
     /// 唯一受控执行入口：K1 中止 → K3 记账 → 查表 → handler 执行 + 计时 + sha256。

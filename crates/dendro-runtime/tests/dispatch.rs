@@ -385,13 +385,234 @@ fn registry_entries_surface_as_hint_candidates_only() {
         .find(|c| c.tool_id == "cli-ncdc")
         .expect("registry 条目应作为候选出现");
     assert_eq!(hit.source, CandidateSource::Registry);
-    assert!(hit
-        .reasons
-        .iter()
-        .any(|r| r.contains("purpose") || r.contains("registry")));
+    assert!(!hit.executable, "静态条目可被发现，不可执行（H.6.1）");
+    assert!(
+        hit.reasons.iter().any(|r| r.contains("仅静态登记")),
+        "{:?}",
+        hit.reasons
+    );
     // registry 候选不在 dispatch 表内 → 直接委派必然 fail-closed
     let mut dispatch = ToolDispatch::with_builtins();
     let proposal = tool_candidate("tool_call", Some("cli-ncdc"), None);
     let outcome = dispatch_from_proposal(&proposal, &mut dispatch, None);
     assert_eq!(outcome.status, DispatchStatus::Rejected);
+}
+
+// ---------------------------------------------------------------------------
+// H.6.1 桥接场景 1：prefctl 风格的静态条目自动召回（零路由规则，executable=false）
+// ---------------------------------------------------------------------------
+
+fn entry(id: &str, purpose: &str) -> ToolEntry {
+    ToolEntry {
+        id: id.into(),
+        provider: "cli".into(),
+        path: format!("/usr/bin/{id}"),
+        version: None,
+        installed_via: Some("apt".into()),
+        installed_at: None,
+        purpose: Some(purpose.into()),
+        last_seen: None,
+        evidence_cmd: Some(format!("{id} --version")),
+    }
+}
+
+fn prefctl_like_registry(dir: &std::path::Path) -> ToolRegistry {
+    let mut reg = ToolRegistry::open(dir.join("tools.json")).unwrap();
+    reg.register(&entry(
+        "cli-ncdu",
+        "交互式磁盘用量分析器，浏览各目录占用空间，找出最占地的文件夹",
+    ))
+    .unwrap();
+    reg.register(&entry(
+        "cli-hyperfine",
+        "命令行性能基准测试工具，多次运行程序测量执行耗时",
+    ))
+    .unwrap();
+    reg.register(&entry(
+        "cli-sqlite3",
+        "SQLite 数据库命令行，查询和修改数据库文件",
+    ))
+    .unwrap();
+    reg.register(&entry("cli-fd-find", "快速文件查找器，按名字模式定位文件"))
+        .unwrap();
+    reg
+}
+
+#[test]
+fn prefctl_style_entries_are_recalled_as_discoverable_only() {
+    let dir = tempdir().unwrap();
+    let registry = prefctl_like_registry(dir.path());
+    let dispatch = ToolDispatch::with_builtins();
+
+    let cands = find_candidates(
+        "哪个目录占的空间最大，帮我看看磁盘用量",
+        &dispatch,
+        Some(&registry),
+        6,
+    );
+    let ncdu = cands
+        .iter()
+        .find(|c| c.tool_id == "cli-ncdu")
+        .expect("purpose 词元命中应自动召回 ncdu，无任何写死路由规则");
+    assert_eq!(ncdu.source, CandidateSource::Registry);
+    assert!(!ncdu.executable);
+    assert!(ncdu.score > 0 && !ncdu.reasons.is_empty(), "{ncdu:?}");
+
+    let cands = find_candidates(
+        "给这条命令做性能基准，测执行耗时",
+        &dispatch,
+        Some(&registry),
+        6,
+    );
+    assert!(
+        cands
+            .iter()
+            .any(|c| c.tool_id == "cli-hyperfine" && !c.executable),
+        "{cands:?}"
+    );
+
+    // 静态条目绝不因召回而获得执行通道：dispatch 表纹丝不动
+    assert!(dispatch.spec("cli-ncdu").is_none());
+    assert_eq!(
+        dispatch.len(),
+        3,
+        "registry 不注入 handler，可执行白名单不变"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// H.6.1 桥接场景 2：可执行优先 —— 同 id 去重保留 Dispatch；同分 executable 排前
+// ---------------------------------------------------------------------------
+
+#[test]
+fn executable_candidates_dedup_and_win_ordering() {
+    let dir = tempdir().unwrap();
+    let mut registry = ToolRegistry::open(dir.path().join("tools.json")).unwrap();
+    // 与内置可执行工具同 id 的静态条目：合并后只应剩 Dispatch 版本
+    registry
+        .register(&entry(
+            "tool.text.sha256",
+            "静态清单里的哈希条目（应被去重）",
+        ))
+        .unwrap();
+    let mut dispatch = ToolDispatch::with_builtins();
+
+    let cands = find_candidates("sha256 文本哈希摘要计算", &dispatch, Some(&registry), 10);
+    let dup: Vec<_> = cands
+        .iter()
+        .filter(|c| c.tool_id == "tool.text.sha256")
+        .collect();
+    assert_eq!(dup.len(), 1, "同 tool_id 双侧命中只保留 Dispatch 版本");
+    assert!(dup[0].executable && dup[0].source == CandidateSource::Dispatch);
+
+    // 同分对决：构造元数据完全等分的两侧，字母序不利的 Dispatch 仍须排前
+    dispatch
+        .register(
+            ToolSpec {
+                tool_id: "z-exec.tool".into(),
+                summary: "查找文件器".into(),
+                tags: vec![],
+                input_hint: String::new(),
+                deterministic: false,
+                direct_matcher: None,
+            },
+            |_args| Ok("命中".into()),
+        )
+        .unwrap();
+    registry
+        .register(&entry("a-reg.tool", "查找文件器"))
+        .unwrap();
+    let cands = find_candidates("查找文件", &dispatch, Some(&registry), 10);
+    let exec = cands
+        .iter()
+        .position(|c| c.tool_id == "z-exec.tool")
+        .expect("dispatch 候选在场");
+    let reg = cands
+        .iter()
+        .position(|c| c.tool_id == "a-reg.tool")
+        .expect("registry 候选在场");
+    assert_eq!(cands[exec].score, cands[reg].score, "同分前提成立");
+    assert!(
+        exec < reg,
+        "同分必须 executable 优先，而非字母序: {cands:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// H.6.1 桥接场景 3：可召回 ≠ 可执行 —— 委派 fail-closed 拦截 + error/friction 留痕
+// ---------------------------------------------------------------------------
+
+#[test]
+fn registry_recalled_tool_delegation_is_fail_closed_with_trace() {
+    let dir = tempdir().unwrap();
+    let registry = prefctl_like_registry(dir.path());
+    let mut dispatch = ToolDispatch::with_builtins();
+    assert_eq!(dispatch.load_registry_hint(&registry), 4);
+
+    // 闸门三态：白名单内 OK；registry 命中给专属理由；完全未知给通用 fail-closed 理由
+    assert!(dendro_runtime::resolve_dispatch_permission("tool.math.eval", &dispatch).is_ok());
+    let rej = dendro_runtime::resolve_dispatch_permission("cli-ncdu", &dispatch).unwrap_err();
+    assert!(
+        rej.message.contains("ToolRegistry") && rej.message.contains("可执行白名单"),
+        "{rej:?}"
+    );
+    let ghost =
+        dendro_runtime::resolve_dispatch_permission("tool.quantum.solve", &dispatch).unwrap_err();
+    assert!(ghost.message.contains("fail-closed"), "{ghost:?}");
+
+    // 模型提案一个「可召回但未白名单」的工具：显式拒绝、零执行、留痕两条
+    let mut sink = TraceSink::open(dir.path().join("trace.jsonl"), "bridge").unwrap();
+    let proposal = tool_candidate("tool_call", Some("cli-ncdu"), Some("ncdu /home/bym"));
+    let outcome = dispatch_from_proposal(&proposal, &mut dispatch, Some(&mut sink));
+    assert_eq!(outcome.status, DispatchStatus::Rejected);
+    assert!(outcome.result.is_none(), "绝不编造输出，更不派生子进程");
+    let reason = outcome.reject_reason.expect("显式拒绝理由");
+    assert!(
+        reason.contains("静态清单") && reason.contains("可执行白名单"),
+        "{reason}"
+    );
+    assert_eq!(
+        dispatch.executed_calls(),
+        0,
+        "未白名单工具的 handler 通道根本不存在"
+    );
+    assert_eq!(outcome.trace_event_ids.len(), 2);
+
+    let trace = TraceStore::open(dir.path().join("trace.jsonl")).unwrap();
+    assert_eq!(trace.len(), 2);
+    let raw = std::fs::read_to_string(dir.path().join("trace.jsonl")).unwrap();
+    assert!(
+        raw.contains("tool.unknown_target") && raw.contains("missing_tool"),
+        "{raw}"
+    );
+    assert!(
+        raw.contains("friction.detected") && raw.contains("missing_primitive"),
+        "{raw}"
+    );
+    // SelfModel 可识别的高频缺口信号：friction 事件 wanted 直指待接入工具
+    assert!(raw.contains("cli-ncdu"), "{raw}");
+}
+
+// ---------------------------------------------------------------------------
+// H.6.1 桥接场景 4：直通隔离 —— try_dispatch_direct 永远摸不到静态条目
+// ---------------------------------------------------------------------------
+
+#[test]
+fn direct_path_is_isolated_from_registry_entries() {
+    let dir = tempdir().unwrap();
+    let registry = prefctl_like_registry(dir.path());
+    let mut dispatch = ToolDispatch::with_builtins();
+    dispatch.load_registry_hint(&registry);
+
+    // 静态条目的 evidence_cmd / path 形态输入绝不获得直通执行
+    assert!(try_dispatch_direct("ncdu --version", &mut dispatch).is_none());
+    assert!(try_dispatch_direct("ncdu /home/bym", &mut dispatch).is_none());
+    assert!(try_dispatch_direct("hyperfine 'sleep 1'", &mut dispatch).is_none());
+    assert_eq!(dispatch.executed_calls(), 0);
+
+    // 直通命中的 tool_id 永远出自编译期注册表（哪怕 registry 里有同名条目）
+    let hit = try_dispatch_direct("sha256:abc", &mut dispatch).expect("内置直通仍在");
+    assert_eq!(hit.tool_id, "tool.text.sha256");
+    assert!(hit.ok && hit.output.starts_with("ba7816bf"));
+    assert_eq!(dispatch.executed_calls(), 1);
 }

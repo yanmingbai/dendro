@@ -8,6 +8,7 @@
 //! 后续扩展（世界模型 / 预演）并入时以本 crate 为基础。
 
 pub mod abort;
+pub mod bridge;
 pub mod budget;
 pub mod compute;
 pub mod cycle;
@@ -23,6 +24,7 @@ pub mod tools_import;
 mod trace_sink;
 
 pub use abort::{AbortHandle, Aborted};
+pub use bridge::{project_registry_entry, score_view, view_from_spec, ToolMetadataView};
 pub use budget::{
     BudgetDimension, BudgetExceeded, BudgetGuard, BudgetLimits, BudgetRemaining, BudgetSnapshot,
     BudgetUsage,
@@ -36,8 +38,8 @@ pub use dispatch::{
     arg_str, DirectMatcher, ToolCallRequest, ToolCallResult, ToolDispatch, ToolHandler, ToolSpec,
 };
 pub use finder::{
-    dispatch_from_proposal, find_candidates, try_dispatch_direct, CandidateSource, CandidateTool,
-    DispatchOutcome, DispatchStatus,
+    dispatch_from_proposal, find_candidates, resolve_dispatch_permission, try_dispatch_direct,
+    CandidateSource, CandidateTool, DispatchOutcome, DispatchStatus, RejectReason,
 };
 pub use friction::{
     parse_friction_lines, sanitize, FrictionIngestor, FrictionRecord, IngestStats, Severity,
