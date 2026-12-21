@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use crate::error::{Result, StoreError};
 
-/// active + shadow 上限（docs/03 A.1）。
+/// active + shadow 安全上限（docs/03 A.2；主控为容量三件套，见 E.5）。
 pub const CAPACITY_LIMIT: usize = 40;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,7 +80,7 @@ impl CapabilityStore {
             && self.capacity_used()? >= CAPACITY_LIMIT
         {
             return Err(StoreError::Capacity(format!(
-                "active+shadow 已达上限 {CAPACITY_LIMIT}（docs/03 A.1）"
+                "active+shadow 已达安全上限 {CAPACITY_LIMIT}（docs/03 A.2）"
             )));
         }
         self.gate0(cap)?;
@@ -179,7 +179,7 @@ impl CapabilityStore {
         }
         if status.counts_capacity() && !was_counting && self.capacity_used()? >= CAPACITY_LIMIT {
             return Err(StoreError::Capacity(format!(
-                "active+shadow 已达上限 {CAPACITY_LIMIT}（docs/03 A.1）"
+                "active+shadow 已达安全上限 {CAPACITY_LIMIT}（docs/03 A.2）"
             )));
         }
         fs::write(

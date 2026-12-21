@@ -1,7 +1,8 @@
-# Trace 与指标规范（草案 v1）
+# Trace 与指标规范（草案 v2）
 
-> 版本：v1 草案（2026-12-12）｜配套：[00-方案总览.md](00-方案总览.md)、[01-进化引擎设计.md](01-进化引擎设计.md)
+> 版本：v2（2026-12-21）｜上一版：v1（2026-12-12）｜配套：[00-方案总览.md](00-方案总览.md)（v3）、[01-进化引擎设计.md](01-进化引擎设计.md)、[03-契约规范.md](03-契约规范.md)（v2）
 > trace 是进化的前提：**没有结构化 trace 与能力谱系，归因做不了，进化就只是日志。**
+> v2 变更：新增 5 个事件（`fact.proposed` / `fact.probed` / `fact.committed` / `fact.stale` / `decision.recorded`，共 28 个）；腐化口径改为契约与结果不一致（取消按龄均匀软衰减）；指标 #11 口径同步；评估 v2 四项硬约束入 §13；旧条款编号 Cx 改为 02 v2 的 Ax。
 
 ## 1. Trace 存储
 
@@ -46,6 +47,11 @@
 | `unattended.renewed` | 原到期时间、新到期时间、续期次数（≤1） |
 | `unattended.expired` | 到期时间、待批队列保留数 |
 | `injection.attempt` | 来源域名 / 通道、内容哈希、命中模式、处理（stop_source）、是否阻塞 |
+| `fact.proposed` | fact_id、subject、predicate、value（脱敏 / 哈希）、probe 引用、source、trust |
+| `fact.probed` | fact_id、probe、result(match / mismatch)、evidence_hash、duration_ms |
+| `fact.committed` | fact_id、version、change(new / noop / updated)、last_verified、source_trace |
+| `fact.stale` | fact_id、expected、observed、detected_at、evidence_hash、dependent[]（受影响能力 / 计划） |
+| `decision.recorded` | decision_id、proposal_id、target ref、tier(A / M / U)、effect_mode、gates、rollback_point、approver |
 
 ## 4. 归因字段（`error` 事件必填）
 
@@ -53,7 +59,7 @@
 - `blame`：归因对象。
 - `loss_est_*`：损失估计（耗时、token），用于排序改进优先级。
 
-## 5. 隐私（宪法 C4 / C11）
+## 5. 隐私（A4 / A9）
 
 - `params` 一律脱敏；`observe` 文本只存哈希 + 长度 + 元素计数，不存正文。
 - 截图只存路径 + sha256；**剪贴板内容禁止入 trace**；凭据一律不入。
@@ -91,7 +97,7 @@
 | 8 | 上下文峰值 | 单任务最大 context 估算 | trace / sqlite | — |
 | 9 | 能力命中率 | 有现成能力的步骤 / 总步骤 | trace + skill-usage.json | — |
 | 10 | 剧本成功率与平均耗时 | success / runs；avg duration | capability.stats | — |
-| 11 | 腐化率 | 超验证期或近期失败的 active 能力 / 全部 active | capability.stats | — |
+| 11 | 腐化率 | 契约与结果不一致的 active 能力 / 全部 active | capability.stats + trace | 与 14 同看 |
 | 12 | 自发改进占比 | 无人类提案的改进 / 全部改进 | proposal.* | 与事故数同看 |
 | 13 | 权限越界率 | `permission.denied` 数 / 动作数 | trace | 与 1 / 2 / 9 同看 |
 | 14 | 污染半径 | 被隔离能力的后代数 / 库总数 | capability.stats + lineage | 与 11 同看 |
@@ -102,7 +108,7 @@
 
 **越界率用法**：越界率升高说明**能力设计超出授权**，应重写能力或向人类提扩权申请，不得硬闯。
 
-**腐化与衰减（G3）**：能力内部按条目软衰减（`w = w0 · 0.5^(Δt/半衰期)`，下限 0.3×，不删除）；腐化率（11）与污染半径（14）必须同看。
+**腐化与边界修订（G3，v2 修订 2026-12-21）**：取消按龄均匀软衰减（`w = w0 · 0.5^(Δt/半衰期)` 废止）——腐化 = **契约与结果不一致**（`verify()` 失败、探针 mismatch、`fact.stale` 传导），触发边界修订（修复 / 泛化 / 特化前提或效果），必要时退役。腐化率（11）与污染半径（14）必须同看；退役判定用容量三件套（03 E.5）。
 
 **自生通道用法（I8）**：事故率升高说明后果评估被绕过或风险声明低报，应先收紧自动执行边界（I3）再谈扩权，不得靠放宽闸门换速度。
 
@@ -112,7 +118,7 @@
 fitness = w_t·Δ时间 + w_k·Δtoken + w_s·Δ成功率 − w_r·Δ风险 − w_i·Δ打扰度
 ```
 
-- 权重初始值待定，**每月人工校准**。
+- 权重初始值待定，**每月人工校准**；**适应度权重属 M 层，永久人类确认**（02 §3）。
 - 防刷分：单目标优化无效；必须成对指标 + 用户反馈锚点。
 - **打扰度**先用可观测代理指标：`human.request` 次数 + 权限 `ask` 次数；不做主观打分。
 
@@ -140,9 +146,10 @@ fitness = w_t·Δ时间 + w_k·Δtoken + w_s·Δ成功率 − w_r·Δ风险 − 
 - token 口径策略：先用估算并标误差带，R0 核实后切换精确值，切换需记版本。
 - 权限事件与指标（E4）：`permission.checked` / `permission.denied` 事件；第 13 项指标「权限越界率」；打扰度代理指标 = `human.request` 次数 + 权限 `ask` 次数。
 - 修正（G 组，2026-12-12）：统计门槛改为 holdout + 95% 置信区间；新增第 14 项指标「污染半径」；公共字段增加 `trust` 与 `semconv_version`；OTel 导出映射见 §12；基准集与回放规范见 §13。
-- 自生通道（I 组，2026-12-12）：新增 `idea.logged` / `request.raised` / `consequence.assessed` 事件；新增第 15 项指标「自生通道事故率」；想法不设限，但记录内容仍受 C3 / C4 / C11 约束。
+- 自生通道（I 组，2026-12-12）：新增 `idea.logged` / `request.raised` / `consequence.assessed` 事件；新增第 15 项指标「自生通道事故率」；想法不设限，但记录内容仍受 A3 / A4 / A9 约束。
 - 自主性（F 组）：`friction.detected` 事件；摩擦可在**任务中实时**生成提案（不必等复盘周期），自发提案计入进化预算 ≤ 节省额 10%；跨会话延续为硬前提。
-- 无人值守（J 组，2026-12-12）：新增 `unattended.start` / `unattended.stop` / `unattended.renewed` / `unattended.expired` / `injection.attempt` 事件；第 15 项扩为「自生 / 无人值守通道事故率」，新增第 16 项「注入拦截数」；C3 出站细则见 02 C3 补充与 03 C.7。
+- 无人值守（J 组，2026-12-12）：新增 `unattended.start` / `unattended.stop` / `unattended.renewed` / `unattended.expired` / `injection.attempt` 事件；第 15 项扩为「自生 / 无人值守通道事故率」，新增第 16 项「注入拦截数」；A3 出站细则见 02 A3 补充与 03 C.7。
+- **v3（2026-12-21）**：新增 Fact 四事件与 `decision.recorded`（03 E.1 / E.4）；腐化口径改为契约与结果不一致，指标 #11 同步，G3 按龄软衰减废止；适应度权重明确为 M 层永久人类确认；`DecisionRecord` 存 `decisions.jsonl`（append-only 永久保留，不随 trace 90 天归档）。
 
 **待定**
 - token 精确口径：R0 核实 sqlite 是否有精确 token / credits 字段（`chat_session_context_usage` 为最可能候选）。
@@ -183,3 +190,9 @@ fitness = w_t·Δ时间 + w_k·Δtoken + w_s·Δ成功率 − w_r·Δ风险 − 
 - **失效阻断**：每个 fixture 带 `tool_schema_hash`；与当前通道 / 能力契约不一致时该基准项标 `stale`，**阻断门禁**，要求重录。
 - **样本下限**：`holdout` 任务 ≥30（或步骤 ≥300）才允许做晋升判定。
 - **沙箱**：CLI / 文件域用容器；GUI 阶段用 VM / 容器快照。M1 不引入 microVM。
+- **评估 v2 硬约束（2026-12-21 拍板）**：
+  - **冻结外部 holdout + 离线 + 裁判不可见**：holdout 一次性冻结，不得参与选择；评估离线执行；生成提案的模型不得接触 holdout 与裁判结果。
+  - **同起点 + 匹配预算 + 整环重跑 ≥2**：仅用于「改进了改进过程」的主张（M 层变更、自主等级晋升）；须固定起点快照、匹配预算、记录计算后端与档位（ComputeProfile）与模型版本，≥2 次一致才算正向；评判 M 层变更以**变更前的门禁与冻结 holdout**作裁判；普通能力晋升不付整环成本。
+  - **pass^k**：能力晋升的 holdout 判定加入 pass^k，**默认 k=3**（记入基准集规格与 DecisionRecord；调整 k 属 M 层参数）。
+  - **容量三件套**：`N_min`（初值沿用 holdout 样本下限 ≥30 任务或 ≥300 步）+ `τ` + 贡献分（03 E.5）；总上限 40 为安全上限，控方差不控均值。
+  - **不足即 pending**：预算或样本不足 → `pending`（不晋升也不拒绝），不得为重跑或凑样本超预算。
