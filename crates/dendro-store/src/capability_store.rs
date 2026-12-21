@@ -7,13 +7,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
-use dendro_proto::{Capability, CapabilityStatus};
+use dendro_proto::{Capability, CapabilityStatus, CapacityTrio};
 use serde::Serialize;
 
 use crate::error::{Result, StoreError};
 
-/// active + shadow 安全上限（docs/03 A.2；主控为容量三件套，见 E.5）。
-pub const CAPACITY_LIMIT: usize = 40;
+/// active + shadow 安全上限（docs/03 A.2 / E.5）：只控方差不控均值，主控为容量三件套。
+pub const CAPACITY_LIMIT: usize = dendro_proto::CAPACITY_SAFETY_CAP;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PutOutcome {
@@ -249,6 +249,27 @@ impl CapabilityStore {
             }
         }
         Ok(count)
+    }
+
+    /// 容量三件套下的退役候选（docs/03 E.5）：贡献分 < τ 且样本 ≥ N_min。
+    ///
+    /// 样本口径暂用 `stats.runs` 作任务数；步骤口径待评估 v2 标定后接入。
+    /// τ 未标定时 `should_retire` 一律返回 false，因此不会产生候选。
+    pub fn retire_candidates(&self, trio: &CapacityTrio) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for id in self.ids()? {
+            let Ok(cap) = self.current(&id) else {
+                continue;
+            };
+            if cap.status != CapabilityStatus::Active {
+                continue;
+            }
+            if trio.should_retire(cap.stats.contribution, cap.stats.runs, 0) {
+                out.push(id);
+            }
+        }
+        out.sort();
+        Ok(out)
     }
 
     pub fn audit_path(&self, id: &str) -> PathBuf {

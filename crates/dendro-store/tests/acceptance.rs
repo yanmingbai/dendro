@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use dendro_proto::*;
 use dendro_store::*;
 use serde_json::json;
@@ -563,4 +563,426 @@ fn benchmark_roundtrip_and_leak_rejected() {
 
     // 非法名称拒绝
     assert!(store.save("../escape", &loaded).is_err());
+}
+
+// ---------- 事实库（docs/03 E.1） ----------
+
+fn base_fact() -> Fact {
+    Fact {
+        id: "host.portal.a11y".into(),
+        version: String::new(),
+        subject: "host:portal".into(),
+        predicate: "a11y_available".into(),
+        value: json!(true),
+        probe: Probe {
+            kind: "exec".into(),
+            spec: "busctl --user introspect org.a11y.Bus".into(),
+            timeout_ms: Some(1000),
+            parse: None,
+        },
+        status: FactStatus::Proposed,
+        trust: Trust::Trusted,
+        source: FactSource::Probe,
+        last_verified: None,
+        evidence: FactEvidence {
+            output_hash: "a".repeat(64),
+            trace_id: Some("trace-1".into()),
+        },
+        lineage: FactLineage {
+            task_id: Some("task-1".into()),
+            step_id: Some("s1".into()),
+            created_at: NaiveDate::from_ymd_opt(2026, 12, 21).unwrap(),
+        },
+        notes: None,
+    }
+}
+
+#[test]
+fn fact_noop_refreshes_last_verified_without_new_version() {
+    let dir = tempdir().unwrap();
+    let mut store = FactStore::open(dir.path().join("facts")).unwrap();
+    let fact = base_fact();
+
+    assert_eq!(store.put(&fact).unwrap(), FactPutOutcome::Stored);
+    let v1 = store.current(&fact.id).unwrap().version;
+    assert_eq!(v1, fact.assertion_hash(), "版本即断言哈希");
+
+    let first = Utc::now();
+    let verified = store.verify(&fact.id, first, "probe").unwrap();
+    assert_eq!(verified.status, FactStatus::Verified);
+
+    let later = first + chrono::Duration::seconds(60);
+    let mut again = fact.clone();
+    again.status = FactStatus::Verified;
+    again.last_verified = Some(later);
+    assert_eq!(store.put(&again).unwrap(), FactPutOutcome::Noop);
+
+    assert_eq!(
+        store.history(&fact.id).unwrap(),
+        vec![v1.clone()],
+        "NOOP 不产生新版本"
+    );
+    assert_eq!(store.current(&fact.id).unwrap().last_verified, Some(later));
+    let audit = std::fs::read_to_string(store.audit_path(&fact.id)).unwrap();
+    assert!(audit.contains("\"op\":\"noop\""));
+}
+
+#[test]
+fn fact_assertion_change_versions_and_blocks_overwrite() {
+    let dir = tempdir().unwrap();
+    let mut store = FactStore::open(dir.path().join("facts")).unwrap();
+    let fact = base_fact();
+    assert_eq!(store.put(&fact).unwrap(), FactPutOutcome::Stored);
+
+    let mut changed = fact.clone();
+    changed.probe.spec = "busctl --user introspect org.a11y.Bus --json".into();
+    assert_eq!(store.put(&changed).unwrap(), FactPutOutcome::Versioned);
+    assert_eq!(store.history(&fact.id).unwrap().len(), 2);
+
+    // 新断言不得跳过 propose–probe–commit
+    let mut direct = changed.clone();
+    direct.status = FactStatus::Verified;
+    direct.last_verified = Some(Utc::now());
+    let err = store.put(&direct).unwrap_err();
+    assert!(matches!(err, StoreError::Conflict(_)), "{err}");
+
+    // 旧版本禁止覆盖
+    let err = store.put(&fact).unwrap_err();
+    assert!(matches!(err, StoreError::Conflict(_)), "{err}");
+
+    // 状态变化必须走迁移接口
+    let mut restatus = changed.clone();
+    restatus.status = FactStatus::Retired;
+    let err = store.put(&restatus).unwrap_err();
+    assert!(matches!(err, StoreError::Conflict(_)), "{err}");
+}
+
+#[test]
+fn fact_status_transitions_and_audit() {
+    let dir = tempdir().unwrap();
+    let mut store = FactStore::open(dir.path().join("facts")).unwrap();
+    let fact = base_fact();
+    store.put(&fact).unwrap();
+
+    let err = store
+        .mark_stale(&fact.id, "探针不一致", "probe")
+        .unwrap_err();
+    assert!(matches!(err, StoreError::IllegalTransition(_)), "{err}");
+
+    assert_eq!(
+        store.verify(&fact.id, Utc::now(), "probe").unwrap().status,
+        FactStatus::Verified
+    );
+    assert_eq!(
+        store
+            .mark_stale(&fact.id, "探针结果不一致", "probe")
+            .unwrap()
+            .status,
+        FactStatus::Stale
+    );
+    assert_eq!(
+        store.verify(&fact.id, Utc::now(), "probe").unwrap().status,
+        FactStatus::Verified
+    );
+    assert_eq!(
+        store.retire(&fact.id, "不再使用", "human").unwrap().status,
+        FactStatus::Retired
+    );
+    let err = store.retire(&fact.id, "重复退役", "human").unwrap_err();
+    assert!(matches!(err, StoreError::IllegalTransition(_)), "{err}");
+    let err = store.verify(&fact.id, Utc::now(), "probe").unwrap_err();
+    assert!(matches!(err, StoreError::IllegalTransition(_)), "{err}");
+
+    let audit = std::fs::read_to_string(store.audit_path(&fact.id)).unwrap();
+    for op in ["put", "verify", "stale", "retire"] {
+        assert!(audit.contains(&format!("\"op\":\"{op}\"")), "审计缺少 {op}");
+    }
+}
+
+#[test]
+fn fact_untrusted_needs_human_confirmation() {
+    let dir = tempdir().unwrap();
+    let mut store = FactStore::open(dir.path().join("facts")).unwrap();
+    let mut fact = base_fact();
+    fact.source = FactSource::External;
+    fact.trust = Trust::Untrusted;
+    store.put(&fact).unwrap();
+
+    let err = store.verify(&fact.id, Utc::now(), "probe").unwrap_err();
+    assert!(matches!(err, StoreError::Invalid { .. }), "{err}");
+
+    let confirmed = store.confirm_by_human(&fact.id, "human").unwrap();
+    assert_eq!(confirmed.source, FactSource::Human);
+    assert_eq!(
+        store.verify(&fact.id, Utc::now(), "human").unwrap().status,
+        FactStatus::Verified
+    );
+
+    let err = store.confirm_by_human(&fact.id, "human").unwrap_err();
+    assert!(matches!(err, StoreError::IllegalTransition(_)), "{err}");
+}
+
+// ---------- 决策记录（docs/03 E.4） ----------
+
+fn base_decision() -> DecisionRecord {
+    DecisionRecord {
+        decision_id: "d-2026-12-21-001".into(),
+        created_at: Utc::now(),
+        proposal_id: "p-1".into(),
+        target: DecisionTarget {
+            object_type: "capability".into(),
+            id: "demo-task".into(),
+            version_before: None,
+            version_after: None,
+        },
+        tier: EffectTier::U,
+        effect_mode: EffectMode::Auto,
+        gates: Gates {
+            constitutional: Some(GateResult {
+                pass: true,
+                detail: None,
+            }),
+            ..Default::default()
+        },
+        evidence: DecisionEvidence {
+            traces: vec!["trace-1".into()],
+            stats_snapshot: None,
+        },
+        rollback_point: RollbackPoint {
+            reference: "capability:demo-task".into(),
+            version: "v1".into(),
+            how: "能力库回滚当前指针".into(),
+        },
+        approver: "auto".into(),
+        outcome: DecisionOutcome::Rejected,
+    }
+}
+
+#[test]
+fn decision_store_is_append_only_and_idempotent() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("decisions.jsonl");
+    let rec = base_decision();
+    {
+        let mut store = DecisionStore::open(&path).unwrap();
+        assert_eq!(store.put(&rec).unwrap(), DecisionPutOutcome::Stored);
+        assert_eq!(store.put(&rec).unwrap(), DecisionPutOutcome::Duplicate);
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.get("d-2026-12-21-001").unwrap().proposal_id, "p-1");
+
+        // applied 必须五门全过 + 变更前后版本
+        let mut applied = rec.clone();
+        applied.decision_id = "d-2026-12-21-002".into();
+        applied.outcome = DecisionOutcome::Applied;
+        applied.target.version_before = Some("v1".into());
+        applied.target.version_after = Some("v2".into());
+        let err = store.put(&applied).unwrap_err();
+        assert!(matches!(err, StoreError::Invalid { .. }), "{err}");
+
+        applied.gates = Gates {
+            constitutional: Some(GateResult {
+                pass: true,
+                detail: None,
+            }),
+            static_check: Some(GateResult {
+                pass: true,
+                detail: None,
+            }),
+            replay: Some(GateResult {
+                pass: true,
+                detail: None,
+            }),
+            statistics: Some(GateResult {
+                pass: true,
+                detail: None,
+            }),
+            risk: Some(GateResult {
+                pass: true,
+                detail: None,
+            }),
+        };
+        assert_eq!(store.put(&applied).unwrap(), DecisionPutOutcome::Stored);
+    }
+    let reopened = DecisionStore::open(&path).unwrap();
+    assert_eq!(reopened.len(), 2, "append-only 日志重开回放");
+    assert_eq!(reopened.all()[1].outcome, DecisionOutcome::Applied);
+}
+
+// ---------- 自我模型（docs/03 E.2） ----------
+
+fn base_self_model() -> SelfModel {
+    let now = Utc::now();
+    SelfModel {
+        id: "self".into(),
+        derived_at: now,
+        source_window: Window {
+            from_ts: now - chrono::Duration::days(1),
+            to_ts: now,
+            trace_count: 100,
+        },
+        capabilities: vec![CapabilityStat {
+            capability_id: "demo-task".into(),
+            version: "v1".into(),
+            runs: 40,
+            success_rate: 0.9,
+            pass_k: Some(0.8),
+            avg_cost: None,
+            failure_modes: vec!["校验超时".into()],
+            insufficient: false,
+        }],
+        channels: vec![ChannelStat {
+            channel_id: "a11y".into(),
+            success_rate: 0.95,
+            p50_ms: 120,
+            insufficient: false,
+        }],
+        coverage_gaps: vec![CoverageGap {
+            intent_cluster: "批量重命名".into(),
+            actual_usage_accuracy: Some(0.6),
+            sample_n: 12,
+            insufficient: false,
+        }],
+        corruptions: vec![],
+    }
+}
+
+#[test]
+fn self_model_same_window_must_be_reproducible() {
+    let dir = tempdir().unwrap();
+    let mut store = SelfModelStore::open(dir.path().join("self_models.jsonl")).unwrap();
+    let model = base_self_model();
+    assert_eq!(store.put(&model).unwrap(), SelfModelPutOutcome::Stored);
+    assert_eq!(store.put(&model).unwrap(), SelfModelPutOutcome::Duplicate);
+
+    let mut drifted = model.clone();
+    drifted.capabilities[0].success_rate = 0.5;
+    let err = store.put(&drifted).unwrap_err();
+    assert!(matches!(err, StoreError::Conflict(_)), "{err}");
+
+    // 零样本必须显式标 insufficient
+    let mut thin = model.clone();
+    thin.source_window.trace_count = 1;
+    thin.capabilities[0].runs = 0;
+    let err = store.put(&thin).unwrap_err();
+    assert!(matches!(err, StoreError::Invalid { .. }), "{err}");
+    thin.capabilities[0].insufficient = true;
+    assert_eq!(store.put(&thin).unwrap(), SelfModelPutOutcome::Stored);
+
+    assert_eq!(store.latest("self").unwrap().source_window.trace_count, 1);
+    assert_eq!(store.len(), 2);
+}
+
+// ---------- 算力档位（docs/03 E.3） ----------
+
+fn base_compute_profile() -> ComputeProfile {
+    ComputeProfile {
+        id: "cloud-strong".into(),
+        backend: "openai-compatible".into(),
+        model_id: "qoder-strong".into(),
+        model_version: "2026-12".into(),
+        tier: ComputeTier::Strong,
+        context_window: 200_000,
+        cost: Some(ComputeCost {
+            input_per_1k: Some(0.003),
+            output_per_1k: Some(0.015),
+            unit: Some("usd".into()),
+        }),
+        availability: Availability::Available,
+        last_verified: Utc::now(),
+        probe: Probe {
+            kind: "http".into(),
+            spec: "GET /v1/models".into(),
+            timeout_ms: Some(2000),
+            parse: None,
+        },
+        notes: None,
+    }
+}
+
+#[test]
+fn compute_profile_probe_refresh_and_audit() {
+    let dir = tempdir().unwrap();
+    let mut store = ComputeProfileStore::open(dir.path().join("compute")).unwrap();
+    let profile = base_compute_profile();
+    assert_eq!(
+        store.put(&profile).unwrap(),
+        ComputeProfilePutOutcome::Stored
+    );
+    assert_eq!(
+        store.put(&profile).unwrap(),
+        ComputeProfilePutOutcome::Duplicate
+    );
+    assert!(store.get("cloud-strong").unwrap().can_propose_meta());
+
+    let at = profile.last_verified + chrono::Duration::seconds(120);
+    let refreshed = store
+        .refresh("cloud-strong", at, Availability::Degraded, "probe")
+        .unwrap();
+    assert_eq!(refreshed.availability, Availability::Degraded);
+    assert_eq!(refreshed.last_verified, at);
+    assert_eq!(
+        store.get("cloud-strong").unwrap().availability,
+        Availability::Degraded
+    );
+
+    let mut weak = profile.clone();
+    weak.id = "local-weak".into();
+    weak.tier = ComputeTier::Weak;
+    store.put(&weak).unwrap();
+    assert!(!store.get("local-weak").unwrap().can_propose_meta());
+    assert_eq!(
+        store.ids().unwrap(),
+        vec!["cloud-strong".to_string(), "local-weak".to_string()]
+    );
+
+    let audit = std::fs::read_to_string(store.audit_path()).unwrap();
+    assert!(audit.contains("\"op\":\"probe\""));
+}
+
+// ---------- 容量三件套（docs/03 E.5） ----------
+
+#[test]
+fn capacity_trio_retire_candidates() {
+    let dir = tempdir().unwrap();
+    let mut store = CapabilityStore::open(dir.path().join("caps")).unwrap();
+
+    let mut weak = base_cap();
+    weak.id = "cap-weak".into();
+    weak.intent = vec!["弱贡献".into()];
+    weak.status = CapabilityStatus::Active;
+    weak.stats.runs = 40;
+    weak.stats.contribution = Some(0.1);
+    store.put(&weak).unwrap();
+
+    let mut strong = base_cap();
+    strong.id = "cap-strong".into();
+    strong.intent = vec!["强贡献".into()];
+    strong.status = CapabilityStatus::Active;
+    strong.stats.runs = 40;
+    strong.stats.contribution = Some(0.9);
+    store.put(&strong).unwrap();
+
+    let trio = CapacityTrio::contract_default();
+    assert!(
+        store.retire_candidates(&trio).unwrap().is_empty(),
+        "τ 未标定不得退役"
+    );
+
+    let mut calibrated = trio.clone();
+    calibrated.tau = Some(0.5);
+    assert_eq!(
+        store.retire_candidates(&calibrated).unwrap(),
+        vec!["cap-weak".to_string()]
+    );
+
+    let mut thin = weak.clone();
+    thin.id = "cap-thin".into();
+    thin.intent = vec!["样本不足".into()];
+    thin.stats.runs = 10;
+    store.put(&thin).unwrap();
+    assert_eq!(
+        store.retire_candidates(&calibrated).unwrap(),
+        vec!["cap-weak".to_string()],
+        "样本不足 N_min 不退役"
+    );
 }
