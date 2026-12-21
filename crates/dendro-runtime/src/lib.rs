@@ -12,6 +12,8 @@ pub mod budget;
 pub mod compute;
 pub mod cycle;
 pub mod demo;
+pub mod dispatch;
+pub mod finder;
 pub mod friction;
 pub mod probe;
 pub mod review;
@@ -30,6 +32,13 @@ pub use compute::{
 };
 pub use cycle::{placeholder_output_hash, proposed_fact, CycleReport, FactCycle};
 pub use demo::{run_demo, DemoSummary, DEMO_ENV_VAR};
+pub use dispatch::{
+    arg_str, DirectMatcher, ToolCallRequest, ToolCallResult, ToolDispatch, ToolHandler, ToolSpec,
+};
+pub use finder::{
+    dispatch_from_proposal, find_candidates, try_dispatch_direct, CandidateSource, CandidateTool,
+    DispatchOutcome, DispatchStatus,
+};
 pub use friction::{
     parse_friction_lines, sanitize, FrictionIngestor, FrictionRecord, IngestStats, Severity,
     WorkspaceBuilder, DEFAULT_CONSTRAINTS, SUMMARY_MAX_CHARS,
@@ -41,3 +50,5 @@ pub use self_model::{
 };
 pub use step::{ReasoningStep, StepReport, StepVerdict};
 pub use tools_import::{adapt_entry, import_json, ImportStats, RejectedEntry};
+// H.6：委派留痕参数需要跨 crate 构造 TraceSink，升为公开 API。
+pub use trace_sink::TraceSink;

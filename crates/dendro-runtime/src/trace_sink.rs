@@ -8,11 +8,24 @@ use chrono::{DateTime, Utc};
 use dendro_proto::{Actor, EventKind, TraceEvent, Trust, SCHEMA_VERSION, SEMCONV_VERSION};
 use dendro_store::{Result, StoreError, TraceStore};
 
-pub(crate) struct TraceSink {
+pub struct TraceSink {
     trace: TraceStore,
     host: String,
     trace_id: String,
     seq: u64,
+    /// 同文件多写入者（H.4 双写入者 / Ledger+Reviewer）同一毫秒各自从 seq=1 起计，
+    /// 必须带实例盐，否则 subject+tag 相同即撞 id。
+    salt: String,
+}
+
+fn sink_salt() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{:x}{:x}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    )
 }
 
 impl TraceSink {
@@ -26,6 +39,7 @@ impl TraceSink {
                 Utc::now().timestamp_millis()
             ),
             seq: 0,
+            salt: sink_salt(),
         })
     }
 
@@ -49,8 +63,9 @@ impl TraceSink {
             subject.trim()
         };
         format!(
-            "ev-{subject}-{tag}-{}-{}",
+            "ev-{subject}-{tag}-{}-{}-{}",
             Utc::now().timestamp_millis(),
+            self.salt,
             self.seq
         )
     }
