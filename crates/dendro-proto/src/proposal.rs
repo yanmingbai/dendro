@@ -3,7 +3,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::common::{Confidence, Risk, Violation};
+use crate::common::{Confidence, Risk, RiskLevel, Violation};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -31,13 +31,96 @@ pub enum Operator {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum TargetKind {
     Capability,
     Channel,
+    Fact,
+    SelfModel,
+    ComputeProfile,
     Policy,
     Metric,
+    Route,
     Operator,
+    /// 门禁阈值、适应度权重、检索与容量参数等元参数（docs/02 §3 M 层）。
+    MetaParam,
+}
+
+/// 生效权档位（docs/02 §2–§3、docs/03 C.1）：A 约束条款 / M 元层 / U 用户态。
+///
+/// `K` 不合法——系统不得对 K 层提案，生成即违宪（docs/02 §1）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum EffectTier {
+    A,
+    M,
+    U,
+}
+
+impl EffectTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EffectTier::A => "A",
+            EffectTier::M => "M",
+            EffectTier::U => "U",
+        }
+    }
+
+    /// 生效是否必须人类参与（C.2）：A 仅人类批准；M 逐提案一次确认；U 门禁全过自动。
+    pub fn requires_human(self) -> bool {
+        matches!(self, EffectTier::A | EffectTier::M)
+    }
+
+    /// 目标对象类型是否落在该档位（docs/02 §3）。
+    pub fn allows_target(self, kind: TargetKind) -> bool {
+        match self {
+            EffectTier::U => matches!(
+                kind,
+                TargetKind::Capability
+                    | TargetKind::Channel
+                    | TargetKind::Fact
+                    | TargetKind::SelfModel
+                    | TargetKind::ComputeProfile
+                    | TargetKind::Policy
+                    | TargetKind::Metric
+                    | TargetKind::Route
+            ),
+            EffectTier::M => matches!(
+                kind,
+                TargetKind::Operator | TargetKind::MetaParam | TargetKind::Route
+            ),
+            // C.1 的 target 列表没有登记 A 层条款类型，A 层提案的对象合法性留给门禁判定。
+            EffectTier::A => true,
+        }
+    }
+}
+
+impl std::fmt::Display for EffectTier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for EffectTier {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "A" => Ok(EffectTier::A),
+            "M" => Ok(EffectTier::M),
+            "U" => Ok(EffectTier::U),
+            // v1 存量映射：layer=object → U，layer=meta → M
+            "OBJECT" => Ok(EffectTier::U),
+            "META" => Ok(EffectTier::M),
+            "K" => Err(serde::de::Error::custom(
+                "tier=K 不合法：系统不得对 K 层提案（生成即违宪，docs/02 §1）",
+            )),
+            other => Err(serde::de::Error::custom(format!(
+                "未知 tier {other}（只接受 A / M / U）"
+            ))),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,13 +130,6 @@ pub struct Target {
     pub id: String,
     #[serde(default)]
     pub version: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Layer {
-    Object,
-    Meta,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,8 +192,18 @@ pub struct ProposalValidation {
     pub split: Split,
     #[serde(default)]
     pub runs: u32,
+    /// pass^k 的 k（docs/04 §13，默认 3；调整 k 属 M 层参数）。
+    #[serde(default = "default_pass_k")]
+    pub k: u32,
+    /// 整环重跑次数；「改进了改进过程」的主张须 ≥2（docs/04 §13）。
+    #[serde(default)]
+    pub reruns: u32,
     #[serde(default)]
     pub pass: String,
+}
+
+fn default_pass_k() -> u32 {
+    3
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,7 +284,9 @@ pub struct Proposal {
     pub author: Authority,
     pub operator: Operator,
     pub target: Target,
-    pub layer: Layer,
+    /// 生效权档位（v2 取代 v1 的 `layer`；反序列化仍接受 `layer` 字段名与 object / meta 旧值）。
+    #[serde(alias = "layer")]
+    pub tier: EffectTier,
     pub evidence: Evidence,
     pub hypothesis: String,
     pub diff: serde_json::Value,
@@ -246,10 +334,37 @@ impl Proposal {
                 "必须量化，或标注不可量化 + 理由（C.2）",
             ));
         }
-        if self.layer == Layer::Meta && self.approval.required != Some(ApprovalReq::Human) {
+        if self.tier.requires_human() && self.approval.required != Some(ApprovalReq::Human) {
             out.push(Violation::new(
                 "approval.required",
-                "layer=meta 必须人工批准（C.2）",
+                format!(
+                    "tier={} 必须人类批准：A 仅人类批准生效，M 逐提案一次确认（docs/03 C.2）",
+                    self.tier
+                ),
+            ));
+        }
+        if self.tier == EffectTier::U
+            && self.risk.level == RiskLevel::R3
+            && self.approval.required != Some(ApprovalReq::Human)
+        {
+            out.push(Violation::new(
+                "approval.required",
+                "U 层例外：R3 动作必须人类批准（docs/03 C.2）",
+            ));
+        }
+        if !self.tier.allows_target(self.target.kind) {
+            out.push(Violation::new(
+                "target.kind",
+                format!("tier={} 不覆盖该对象类型（docs/02 §3）", self.tier),
+            ));
+        }
+        if self.validation.k == 0 {
+            out.push(Violation::new("validation.k", "pass^k 的 k 必须 ≥1"));
+        }
+        if self.tier == EffectTier::M && self.validation.reruns < 2 {
+            out.push(Violation::new(
+                "validation.reruns",
+                "M 层（过程类）主张须整环重跑 ≥2（docs/04 §13）",
             ));
         }
         if self.rollback.to.trim().is_empty() || self.rollback.trigger.trim().is_empty() {

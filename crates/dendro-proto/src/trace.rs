@@ -3,7 +3,12 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::common::{Actor, Budget, Confidence, Cost, RiskLevel, TaskSource, Trust, Violation};
+use crate::common::{
+    scan_text, sha256_hex_ok, Actor, Budget, Confidence, Cost, RiskLevel, TaskSource, Trust,
+    Violation,
+};
+use crate::objects::{EffectMode, FactSource, Gates, Probe, RollbackPoint};
+use crate::proposal::EffectTier;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -413,6 +418,82 @@ pub struct InjectionAttemptData {
     pub blocked: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FactProbeResult {
+    Match,
+    Mismatch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FactChange {
+    New,
+    Noop,
+    Updated,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FactProposedData {
+    pub fact_id: String,
+    pub subject: String,
+    pub predicate: String,
+    /// 脱敏后的断言值；敏感值改存 `value_sha256`（docs/04 §5）。
+    #[serde(default)]
+    pub value_redacted: Option<serde_json::Value>,
+    #[serde(default)]
+    pub value_sha256: Option<String>,
+    /// 探针引用（Fact 上的 probe 标识 / 版本）。
+    pub probe_ref: String,
+    /// 事实来源；信任度由公共字段 `trust` 承载（docs/04 §2），事件数据里不重复。
+    pub source: FactSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FactProbedData {
+    pub fact_id: String,
+    pub probe: Probe,
+    pub result: FactProbeResult,
+    /// 探针输出哈希（不存正文）。
+    pub evidence_hash: String,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FactCommittedData {
+    pub fact_id: String,
+    pub version: String,
+    /// noop = 探针通过且内容未变，只刷 last_verified（docs/03 E.1）。
+    pub change: FactChange,
+    pub last_verified: DateTime<Utc>,
+    #[serde(default)]
+    pub source_trace: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FactStaleData {
+    pub fact_id: String,
+    pub expected: serde_json::Value,
+    pub observed: serde_json::Value,
+    pub detected_at: DateTime<Utc>,
+    pub evidence_hash: String,
+    /// 受影响的能力 / 计划。
+    #[serde(default)]
+    pub dependent: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DecisionRecordedData {
+    pub decision_id: String,
+    pub proposal_id: String,
+    pub target_ref: String,
+    pub tier: EffectTier,
+    pub effect_mode: EffectMode,
+    pub gates: Gates,
+    pub rollback_point: RollbackPoint,
+    pub approver: String,
+}
+
 /// 事件体：`event` 字段为契约名（docs/04 §3）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event")]
@@ -463,6 +544,16 @@ pub enum EventKind {
     UnattendedExpired(UnattendedExpiredData),
     #[serde(rename = "injection.attempt")]
     InjectionAttempt(InjectionAttemptData),
+    #[serde(rename = "fact.proposed")]
+    FactProposed(FactProposedData),
+    #[serde(rename = "fact.probed")]
+    FactProbed(FactProbedData),
+    #[serde(rename = "fact.committed")]
+    FactCommitted(FactCommittedData),
+    #[serde(rename = "fact.stale")]
+    FactStale(FactStaleData),
+    #[serde(rename = "decision.recorded")]
+    DecisionRecorded(DecisionRecordedData),
 }
 
 impl EventKind {
@@ -491,7 +582,24 @@ impl EventKind {
             EventKind::UnattendedRenewed(_) => "unattended.renewed",
             EventKind::UnattendedExpired(_) => "unattended.expired",
             EventKind::InjectionAttempt(_) => "injection.attempt",
+            EventKind::FactProposed(_) => "fact.proposed",
+            EventKind::FactProbed(_) => "fact.probed",
+            EventKind::FactCommitted(_) => "fact.committed",
+            EventKind::FactStale(_) => "fact.stale",
+            EventKind::DecisionRecorded(_) => "decision.recorded",
         }
+    }
+
+    /// v2 新增事件（docs/04 §3）：不得用旧 schema 版本承载。
+    pub fn requires_schema_v2(&self) -> bool {
+        matches!(
+            self,
+            EventKind::FactProposed(_)
+                | EventKind::FactProbed(_)
+                | EventKind::FactCommitted(_)
+                | EventKind::FactStale(_)
+                | EventKind::DecisionRecorded(_)
+        )
     }
 
     /// 事件引用的能力（id@version），用于按能力检索。
@@ -513,6 +621,38 @@ impl EventKind {
         }
     }
 }
+
+/// docs/04 §3 的全部事件名（v2 共 28 个）。
+pub const ALL_EVENT_TAGS: [&str; 28] = [
+    "task.start",
+    "task.end",
+    "step.plan",
+    "step.act",
+    "step.observe",
+    "human.request",
+    "human.response",
+    "error",
+    "proposal",
+    "gate.checked",
+    "promote",
+    "rollback",
+    "permission.checked",
+    "permission.denied",
+    "friction.detected",
+    "idea.logged",
+    "request.raised",
+    "consequence.assessed",
+    "unattended.start",
+    "unattended.stop",
+    "unattended.renewed",
+    "unattended.expired",
+    "injection.attempt",
+    "fact.proposed",
+    "fact.probed",
+    "fact.committed",
+    "fact.stale",
+    "decision.recorded",
+];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TraceEvent {
@@ -554,6 +694,14 @@ impl TraceEvent {
         if self.semconv_version.trim().is_empty() {
             out.push(Violation::new("semconv_version", "不能为空（必须 pin）"));
         }
+        if self.kind.requires_schema_v2()
+            && crate::schema_major(&self.schema_version).unwrap_or(0) < 2
+        {
+            out.push(Violation::new(
+                "schema_version",
+                "v2 新增事件必须用 schema_version ≥ 2 承载（docs/04 §3）",
+            ));
+        }
         match &self.kind {
             EventKind::TaskStart(_) | EventKind::TaskEnd(_) => {
                 if self
@@ -578,6 +726,79 @@ impl TraceEvent {
             }
             EventKind::Error(d) if d.class.trim().is_empty() => {
                 out.push(Violation::new("error.class", "不能为空"));
+            }
+            EventKind::FactProposed(d) => {
+                for (field, value) in [
+                    ("fact_id", &d.fact_id),
+                    ("subject", &d.subject),
+                    ("predicate", &d.predicate),
+                    ("probe_ref", &d.probe_ref),
+                ] {
+                    if value.trim().is_empty() {
+                        out.push(Violation::new(field, "不能为空"));
+                    }
+                }
+                if d.value_redacted.is_none() && d.value_sha256.is_none() {
+                    out.push(Violation::new(
+                        "value",
+                        "必须给脱敏值或哈希之一（docs/04 §5）",
+                    ));
+                }
+                if let Some(hash) = &d.value_sha256 {
+                    if !sha256_hex_ok(hash) {
+                        out.push(Violation::new(
+                            "value_sha256",
+                            "必须是 64 位十六进制哈希（不存正文）",
+                        ));
+                    }
+                }
+                if let Some(value) = &d.value_redacted {
+                    scan_text(&value.to_string(), "value_redacted", &mut out);
+                }
+            }
+            EventKind::FactProbed(d) => {
+                if d.fact_id.trim().is_empty() {
+                    out.push(Violation::new("fact_id", "不能为空"));
+                }
+                if !sha256_hex_ok(&d.evidence_hash) {
+                    out.push(Violation::new(
+                        "evidence_hash",
+                        "必须是 64 位十六进制哈希（不存正文）",
+                    ));
+                }
+            }
+            EventKind::FactCommitted(d) => {
+                if d.fact_id.trim().is_empty() {
+                    out.push(Violation::new("fact_id", "不能为空"));
+                }
+                if d.version.trim().is_empty() {
+                    out.push(Violation::new("version", "不能为空"));
+                }
+            }
+            EventKind::FactStale(d) => {
+                if d.fact_id.trim().is_empty() {
+                    out.push(Violation::new("fact_id", "不能为空"));
+                }
+                if !sha256_hex_ok(&d.evidence_hash) {
+                    out.push(Violation::new(
+                        "evidence_hash",
+                        "必须是 64 位十六进制哈希（不存正文）",
+                    ));
+                }
+                scan_text(&d.expected.to_string(), "expected", &mut out);
+                scan_text(&d.observed.to_string(), "observed", &mut out);
+            }
+            EventKind::DecisionRecorded(d) => {
+                for (field, value) in [
+                    ("decision_id", &d.decision_id),
+                    ("proposal_id", &d.proposal_id),
+                    ("target_ref", &d.target_ref),
+                    ("approver", &d.approver),
+                ] {
+                    if value.trim().is_empty() {
+                        out.push(Violation::new(field, "不能为空"));
+                    }
+                }
             }
             _ => {}
         }

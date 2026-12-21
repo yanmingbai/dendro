@@ -20,7 +20,7 @@
 | `trace_id` / `task_id` / `session_id` | string | 关联键 |
 | `actor` | enum | agent / daemon / human / scheduler |
 | `host` | string | 执行主机 |
-| `schema_version` | string | 事件 schema 版本 |
+| `schema_version` | string | 事件 schema 版本。当前 `SCHEMA_VERSION="2"`（v1 事件仍可反序列化，见 `SCHEMA_VERSION_V1="1"`）；**显式版本号校验**：5 个 v2 新增事件要求 `schema_version` 主版本 ≥ 2，否则判违例（05 M11） |
 | `semconv_version` | string | 导出层对齐的 OTel semconv 版本（pin 到具体 commit） |
 | `trust` | enum | trusted / untrusted；外部来源一律 untrusted |
 
@@ -47,7 +47,7 @@
 | `unattended.renewed` | 原到期时间、新到期时间、续期次数（≤1） |
 | `unattended.expired` | 到期时间、待批队列保留数 |
 | `injection.attempt` | 来源域名 / 通道、内容哈希、命中模式、处理（stop_source）、是否阻塞 |
-| `fact.proposed` | fact_id、subject、predicate、value（脱敏 / 哈希）、probe 引用、source、trust |
+| `fact.proposed` | fact_id、subject、predicate、value（脱敏 / 哈希）、probe 引用、source；`trust` 用**公共字段**（事件数据里不重复，05 M1） |
 | `fact.probed` | fact_id、probe、result(match / mismatch)、evidence_hash、duration_ms |
 | `fact.committed` | fact_id、version、change(new / noop / updated)、last_verified、source_trace |
 | `fact.stale` | fact_id、expected、observed、detected_at、evidence_hash、dependent[]（受影响能力 / 计划） |

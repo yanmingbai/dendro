@@ -57,6 +57,7 @@ fn base_cap() -> Capability {
         id: "demo-task".into(),
         version: "v1".into(),
         kind: CapabilityKind::Playbook,
+        asset_class: Some(AssetClass::DeclarativePlaybook),
         name: "示例任务".into(),
         description: "做一件可验证的事".into(),
         intent: vec!["示例".into()],
@@ -70,6 +71,7 @@ fn base_cap() -> Capability {
             timeout_ms: Some(3000),
             retry: Some(0),
             verify: Some("ui.confirmed == true".into()),
+            model_in_loop: false,
         }],
         effects: vec!["ui.confirmed == true".into()],
         postconditions: vec!["ui.confirmed == true".into()],
@@ -107,7 +109,7 @@ fn valid_proposal(id: &str) -> Proposal {
             id: "demo-task".into(),
             version: None,
         },
-        layer: Layer::Object,
+        tier: EffectTier::U,
         evidence: Evidence {
             traces: vec!["trace-1".into()],
             summary: "步骤失败集中在校验".into(),
@@ -126,6 +128,8 @@ fn valid_proposal(id: &str) -> Proposal {
                 canary: None,
             },
             runs: 1,
+            k: 3,
+            reruns: 0,
             pass: "ok".into(),
         },
         rollback: Rollback {

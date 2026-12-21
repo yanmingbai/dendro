@@ -153,12 +153,29 @@ pub fn find_forbidden_markers(text: &str) -> Vec<&'static str> {
         .collect()
 }
 
+/// 对象稳定标识：非空，小写字母 / 数字 / `-` / `.` / `_`，首尾不为分隔符。
+///
+/// docs/03 E.1 把 Fact 的 `id` 写作 kebab-case，示例却是 `host.portal.screenshot`；
+/// 此处按示例放宽到点分标识，kebab-only 的口径差异见交付说明。
+pub fn object_id_ok(s: &str) -> bool {
+    if s.is_empty() || s.starts_with(['-', '.', '_']) || s.ends_with(['-', '.', '_']) {
+        return false;
+    }
+    s.chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.' | '_'))
+}
+
+/// sha256 十六进制摘要（64 位小写 / 大写十六进制）。
+pub fn sha256_hex_ok(s: &str) -> bool {
+    s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
 pub(crate) fn scan_text(text: &str, field: &str, out: &mut Vec<Violation>) {
     let hits = find_forbidden_markers(text);
     if !hits.is_empty() {
         out.push(Violation::new(
             field,
-            format!("含凭据类标记 {hits:?}（宪法 C3/C4/C11）"),
+            format!("含凭据类标记 {hits:?}（宪法 A3/A4/A9）"),
         ));
     }
 }

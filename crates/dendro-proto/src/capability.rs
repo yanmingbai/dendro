@@ -19,6 +19,28 @@ pub enum CapabilityKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetClass {
+    /// 确定性 API：执行锚定在脚本 / 工具调用，无模型判断。
+    DeterministicApi,
+    /// 声明式 playbook：步骤固定，模型判断只允许出现在标了 `model_in_loop` 的兜底步骤。
+    DeclarativePlaybook,
+    /// 文本说明书：只作发现 / 指路 / 人类兜底，不得作为 active 执行体。
+    TextGuide,
+}
+
+impl AssetClass {
+    /// 资产优先级（docs/03 A.2）：确定性 API > 声明式 playbook > 文本说明书。
+    pub fn rank(self) -> u8 {
+        match self {
+            AssetClass::DeterministicApi => 0,
+            AssetClass::DeclarativePlaybook => 1,
+            AssetClass::TextGuide => 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CapabilityStatus {
     Draft,
@@ -31,7 +53,7 @@ pub enum CapabilityStatus {
 }
 
 impl CapabilityStatus {
-    /// 计入库容量（active + shadow 上限 40）。
+    /// 计入库容量（active + shadow；40 为安全上限，主控为容量三件套，见 docs/03 A.2 / E.5）。
     pub fn counts_capacity(self) -> bool {
         matches!(self, CapabilityStatus::Active | CapabilityStatus::Shadow)
     }
@@ -64,6 +86,9 @@ pub struct Step {
     pub retry: Option<u32>,
     #[serde(default)]
     pub verify: Option<String>,
+    /// 该步骤是否依赖模型判断；playbook 中只允许出现在兜底路径（docs/03 A.1 / A.2）。
+    #[serde(default)]
+    pub model_in_loop: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +123,12 @@ pub struct CapStats {
     pub success: u64,
     #[serde(default)]
     pub avg_ms: u64,
+    /// pass^k 观测值（k 由基准集规格给定，默认 3；docs/04 §13）。
+    #[serde(default)]
+    pub pass_k: Option<f64>,
+    /// 贡献分（派生；公式待评估 v2 标定，docs/03 E.5）。
+    #[serde(default)]
+    pub contribution: Option<f64>,
     #[serde(default)]
     pub last_verified: Option<NaiveDate>,
     #[serde(default)]
@@ -155,6 +186,9 @@ pub struct Capability {
     pub id: String,
     pub version: String,
     pub kind: CapabilityKind,
+    /// 资产形态（docs/03 A.1，v2 必填）；缺省仅用于兼容 v1 存量数据，validate 会判违例。
+    #[serde(default)]
+    pub asset_class: Option<AssetClass>,
     pub name: String,
     pub description: String,
     pub intent: Vec<String>,
@@ -227,20 +261,51 @@ impl Capability {
         if self.steps.is_empty() {
             out.push(Violation::new("steps", "至少一个步骤"));
         }
+        match self.asset_class {
+            None => out.push(Violation::new(
+                "asset_class",
+                "v2 必填：deterministic_api / declarative_playbook / text_guide（docs/03 A.1）",
+            )),
+            Some(AssetClass::TextGuide) if self.status == CapabilityStatus::Active => {
+                out.push(Violation::new(
+                    "asset_class",
+                    "text_guide 不得作为 active 执行体（docs/03 A.2）",
+                ));
+            }
+            Some(AssetClass::DeterministicApi) => {
+                if let Some(i) = self.steps.iter().position(|s| s.model_in_loop) {
+                    out.push(Violation::new(
+                        format!("steps[{i}].model_in_loop"),
+                        "deterministic_api 不得含依赖模型判断的步骤（docs/03 A.2）",
+                    ));
+                }
+            }
+            _ => {}
+        }
+        if let Some(p) = self.stats.pass_k {
+            if !(0.0..=1.0).contains(&p) {
+                out.push(Violation::new("stats.pass_k", "必须是 [0,1] 内的比率"));
+            }
+        }
+        if let Some(c) = self.stats.contribution {
+            if !c.is_finite() {
+                out.push(Violation::new("stats.contribution", "必须是有限数值"));
+            }
+        }
         if self.risk.level == RiskLevel::R3 && self.status == CapabilityStatus::Active {
-            out.push(Violation::new("risk", "R3 不得处于 active（宪法 C8）"));
+            out.push(Violation::new("risk", "R3 不得处于 active（宪法 A6）"));
         }
         if self.status == CapabilityStatus::Active {
             if self.postconditions.is_empty() {
                 out.push(Violation::new(
                     "postconditions",
-                    "active 必须有后置校验（宪法 C12）",
+                    "active 必须有后置校验（宪法 A10）",
                 ));
             }
             if !self.verification.is_judgeable() {
                 out.push(Violation::new(
                     "verification",
-                    "active 必须有可判定的校验方式（宪法 C12）",
+                    "active 必须有可判定的校验方式（宪法 A10）",
                 ));
             }
         }

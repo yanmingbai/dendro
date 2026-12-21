@@ -1,4 +1,4 @@
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use dendro_proto::*;
 
 fn base_cap() -> Capability {
@@ -6,6 +6,7 @@ fn base_cap() -> Capability {
         id: "demo-task".into(),
         version: "v1".into(),
         kind: CapabilityKind::Playbook,
+        asset_class: Some(AssetClass::DeclarativePlaybook),
         name: "示例任务".into(),
         description: "做一件可验证的事".into(),
         intent: vec!["示例".into()],
@@ -19,6 +20,7 @@ fn base_cap() -> Capability {
             timeout_ms: Some(3000),
             retry: Some(0),
             verify: Some("ui.confirmed == true".into()),
+            model_in_loop: false,
         }],
         effects: vec!["ui.confirmed == true".into()],
         postconditions: vec!["ui.confirmed == true".into()],
@@ -113,6 +115,40 @@ fn capability_content_hash_changes_with_content_not_status() {
 }
 
 #[test]
+fn capability_asset_class_rules() {
+    let mut missing = base_cap();
+    missing.asset_class = None;
+    assert!(missing.validate().iter().any(|v| v.field == "asset_class"));
+
+    let mut guide = base_cap();
+    guide.asset_class = Some(AssetClass::TextGuide);
+    guide.status = CapabilityStatus::Active;
+    assert!(guide.validate().iter().any(|v| v.field == "asset_class"));
+    guide.status = CapabilityStatus::Draft;
+    assert!(guide.validate().is_empty(), "{:?}", guide.validate());
+
+    let mut det = base_cap();
+    det.asset_class = Some(AssetClass::DeterministicApi);
+    det.steps[0].model_in_loop = true;
+    assert!(det
+        .validate()
+        .iter()
+        .any(|v| v.field == "steps[0].model_in_loop"));
+    det.steps[0].model_in_loop = false;
+    assert!(det.validate().is_empty(), "{:?}", det.validate());
+}
+
+#[test]
+fn capability_stats_pass_k_and_contribution() {
+    let mut cap = base_cap();
+    cap.stats.pass_k = Some(0.9);
+    cap.stats.contribution = Some(1.5);
+    assert!(cap.validate().is_empty(), "{:?}", cap.validate());
+    cap.stats.pass_k = Some(1.5);
+    assert!(cap.validate().iter().any(|v| v.field == "stats.pass_k"));
+}
+
+#[test]
 fn channel_rules() {
     let sense = ChannelContract {
         id: "ocr".into(),
@@ -144,13 +180,87 @@ fn channel_rules() {
 }
 
 #[test]
-fn proposal_meta_requires_human() {
+fn proposal_tier_approval_rules() {
     let mut p = valid_proposal();
-    p.layer = Layer::Meta;
+    p.tier = EffectTier::M;
+    p.target.kind = TargetKind::MetaParam;
     p.approval.required = Some(ApprovalReq::Auto);
-    assert!(p.validate().iter().any(|v| v.field == "approval.required"));
+    let v = p.validate();
+    assert!(v.iter().any(|x| x.field == "approval.required"));
+    assert!(v.iter().any(|x| x.field == "validation.reruns"));
     p.approval.required = Some(ApprovalReq::Human);
-    assert!(p.validate().is_empty());
+    p.validation.reruns = 2;
+    assert!(p.validate().is_empty(), "{:?}", p.validate());
+
+    let mut a = valid_proposal();
+    a.tier = EffectTier::A;
+    a.approval.required = Some(ApprovalReq::Human);
+    assert!(a.validate().is_empty(), "{:?}", a.validate());
+    a.approval.required = Some(ApprovalReq::Auto);
+    assert!(a.validate().iter().any(|x| x.field == "approval.required"));
+}
+
+#[test]
+fn proposal_u_tier_exceptions_and_target_scope() {
+    let mut r3 = valid_proposal();
+    r3.risk.level = RiskLevel::R3;
+    assert!(r3.validate().iter().any(|x| x.field == "approval.required"));
+    r3.approval.required = Some(ApprovalReq::Human);
+    assert!(r3.validate().is_empty(), "{:?}", r3.validate());
+
+    let mut u_on_meta = valid_proposal();
+    u_on_meta.target.kind = TargetKind::MetaParam;
+    assert!(u_on_meta
+        .validate()
+        .iter()
+        .any(|x| x.field == "target.kind"));
+
+    let mut m_on_cap = valid_proposal();
+    m_on_cap.tier = EffectTier::M;
+    m_on_cap.approval.required = Some(ApprovalReq::Human);
+    m_on_cap.validation.reruns = 2;
+    assert!(m_on_cap.validate().iter().any(|x| x.field == "target.kind"));
+}
+
+#[test]
+fn proposal_tier_legacy_layer_still_parses() {
+    let p = valid_proposal();
+
+    let mut legacy = serde_json::to_value(&p).unwrap();
+    legacy.as_object_mut().unwrap().remove("tier");
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .insert("layer".into(), serde_json::json!("meta"));
+    let back: Proposal = serde_json::from_value(legacy).unwrap();
+    assert_eq!(back.tier, EffectTier::M);
+
+    let mut legacy_object = serde_json::to_value(&p).unwrap();
+    legacy_object.as_object_mut().unwrap().remove("tier");
+    legacy_object
+        .as_object_mut()
+        .unwrap()
+        .insert("layer".into(), serde_json::json!("object"));
+    let back: Proposal = serde_json::from_value(legacy_object).unwrap();
+    assert_eq!(back.tier, EffectTier::U);
+
+    let mut k = serde_json::to_value(&p).unwrap();
+    k.as_object_mut()
+        .unwrap()
+        .insert("tier".into(), serde_json::json!("K"));
+    assert!(
+        serde_json::from_value::<Proposal>(k).is_err(),
+        "tier=K 生成即违宪"
+    );
+}
+
+#[test]
+fn proposal_validation_defaults_k_to_three() {
+    let p = valid_proposal();
+    let mut v = serde_json::to_value(&p).unwrap();
+    v["validation"].as_object_mut().unwrap().remove("k");
+    let back: Proposal = serde_json::from_value(v).unwrap();
+    assert_eq!(back.validation.k, 3, "pass^k 默认 k=3（docs/04 §13）");
 }
 
 #[test]
@@ -197,7 +307,7 @@ fn valid_proposal() -> Proposal {
             id: "demo-task".into(),
             version: Some("v1".into()),
         },
-        layer: Layer::Object,
+        tier: EffectTier::U,
         evidence: Evidence {
             traces: vec!["t-1".into()],
             summary: "三次返工".into(),
@@ -219,6 +329,8 @@ fn valid_proposal() -> Proposal {
                 canary: Some(Canary::Fraction(0.1)),
             },
             runs: 30,
+            k: 3,
+            reruns: 0,
             pass: "holdout 95% CI 下界更高".into(),
         },
         rollback: Rollback {
@@ -498,13 +610,69 @@ fn all_event_samples() -> Vec<TraceEvent> {
             action: "stop_source".into(),
             blocked: true,
         })),
+        trace(EventKind::FactProposed(FactProposedData {
+            fact_id: "host.portal.screenshot".into(),
+            subject: "host:portal".into(),
+            predicate: "available".into(),
+            value_redacted: Some(serde_json::json!({"ok": true})),
+            value_sha256: None,
+            probe_ref: "probe-1".into(),
+            source: FactSource::Probe,
+        })),
+        trace(EventKind::FactProbed(FactProbedData {
+            fact_id: "host.portal.screenshot".into(),
+            probe: Probe {
+                kind: "exec".into(),
+                spec: "busctl introspect".into(),
+                timeout_ms: Some(1000),
+                parse: None,
+            },
+            result: FactProbeResult::Match,
+            evidence_hash: "c".repeat(64),
+            duration_ms: 12,
+        })),
+        trace(EventKind::FactCommitted(FactCommittedData {
+            fact_id: "host.portal.screenshot".into(),
+            version: "v1".into(),
+            change: FactChange::Noop,
+            last_verified: now,
+            source_trace: Some("tr-1".into()),
+        })),
+        trace(EventKind::FactStale(FactStaleData {
+            fact_id: "host.portal.screenshot".into(),
+            expected: serde_json::json!("available"),
+            observed: serde_json::json!("unavailable"),
+            detected_at: now,
+            evidence_hash: "d".repeat(64),
+            dependent: vec!["demo-task@v1".into()],
+        })),
+        trace(EventKind::DecisionRecorded(DecisionRecordedData {
+            decision_id: "d-2026-12-21-001".into(),
+            proposal_id: "p-1".into(),
+            target_ref: "demo-task@v1".into(),
+            tier: EffectTier::U,
+            effect_mode: EffectMode::Auto,
+            gates: Gates {
+                constitutional: Some(GateResult {
+                    pass: true,
+                    detail: None,
+                }),
+                ..Default::default()
+            },
+            rollback_point: RollbackPoint {
+                reference: "demo-task".into(),
+                version: "v1".into(),
+                how: "能力库回滚到旧版本".into(),
+            },
+            approver: "auto".into(),
+        })),
     ]
 }
 
 #[test]
 fn trace_all_events_roundtrip_and_validate() {
     let events = all_event_samples();
-    assert_eq!(events.len(), 23, "覆盖 docs/04 §3 全部事件");
+    assert_eq!(events.len(), 28, "覆盖 docs/04 §3 全部事件");
     let mut tags = std::collections::HashSet::new();
     for ev in &events {
         assert!(
@@ -518,19 +686,103 @@ fn trace_all_events_roundtrip_and_validate() {
         let back: TraceEvent = serde_json::from_str(&line).expect("反序列化");
         assert_eq!(ev, &back);
     }
-    for required in [
-        "idea.logged",
-        "request.raised",
-        "consequence.assessed",
-        "friction.detected",
-        "unattended.start",
-        "unattended.stop",
-        "unattended.renewed",
-        "unattended.expired",
-        "injection.attempt",
-    ] {
+    for required in ALL_EVENT_TAGS {
         assert!(tags.contains(required), "缺少事件 {required}");
     }
+}
+
+#[test]
+fn trace_v2_events_require_schema_v2() {
+    let mut ev = trace(EventKind::FactCommitted(FactCommittedData {
+        fact_id: "host.portal.screenshot".into(),
+        version: "v1".into(),
+        change: FactChange::Updated,
+        last_verified: Utc::now(),
+        source_trace: None,
+    }));
+    assert!(ev.validate().is_empty(), "{:?}", ev.validate());
+    ev.schema_version = SCHEMA_VERSION_V1.into();
+    assert!(ev.validate().iter().any(|v| v.field == "schema_version"));
+
+    let mut old = trace(EventKind::IdeaLogged(IdeaLoggedData {
+        content_redacted: "想法".into(),
+        step_id: None,
+        friction_ref: None,
+    }));
+    old.schema_version = SCHEMA_VERSION_V1.into();
+    assert!(old.validate().is_empty(), "v1 事件仍可用 v1 版本号承载");
+}
+
+#[test]
+fn trace_v1_event_json_still_deserializes() {
+    let line = r#"{"event_id":"e-1","ts_wall":"2026-12-12T00:00:00Z","ts_mono_ms":1,"actor":"agent","host":"h","schema_version":"1","semconv_version":"dev-unpinned","event":"idea.logged","content_redacted":"x"}"#;
+    let ev: TraceEvent = serde_json::from_str(line).expect("v1 事件仍可反序列化");
+    assert_eq!(ev.kind.tag(), "idea.logged");
+    assert_eq!(ev.trust, Trust::Trusted);
+    assert!(ev.validate().is_empty(), "{:?}", ev.validate());
+}
+
+#[test]
+fn trace_fact_events_validation() {
+    let mut ev = trace(EventKind::FactProposed(FactProposedData {
+        fact_id: "host.portal.screenshot".into(),
+        subject: "host:portal".into(),
+        predicate: "available".into(),
+        value_redacted: None,
+        value_sha256: None,
+        probe_ref: "probe-1".into(),
+        source: FactSource::Probe,
+    }));
+    assert!(ev.validate().iter().any(|v| v.field == "value"));
+
+    ev.kind = EventKind::FactProposed(FactProposedData {
+        fact_id: "host.portal.screenshot".into(),
+        subject: "host:portal".into(),
+        predicate: "available".into(),
+        value_redacted: None,
+        value_sha256: Some("zz".into()),
+        probe_ref: "probe-1".into(),
+        source: FactSource::Probe,
+    });
+    assert!(ev.validate().iter().any(|v| v.field == "value_sha256"));
+
+    ev.kind = EventKind::FactProposed(FactProposedData {
+        fact_id: "host.portal.screenshot".into(),
+        subject: "host:portal".into(),
+        predicate: "available".into(),
+        value_redacted: Some(serde_json::json!({"note": "api_key=abc"})),
+        value_sha256: None,
+        probe_ref: "probe-1".into(),
+        source: FactSource::External,
+    });
+    assert!(ev.validate().iter().any(|v| v.field == "value_redacted"));
+
+    let mut probed = trace(EventKind::FactProbed(FactProbedData {
+        fact_id: "host.portal.screenshot".into(),
+        probe: Probe {
+            kind: "exec".into(),
+            spec: "busctl introspect".into(),
+            timeout_ms: None,
+            parse: None,
+        },
+        result: FactProbeResult::Mismatch,
+        evidence_hash: "short".into(),
+        duration_ms: 5,
+    }));
+    assert!(probed.validate().iter().any(|v| v.field == "evidence_hash"));
+    probed.kind = EventKind::FactProbed(FactProbedData {
+        fact_id: "host.portal.screenshot".into(),
+        probe: Probe {
+            kind: "exec".into(),
+            spec: "busctl introspect".into(),
+            timeout_ms: None,
+            parse: None,
+        },
+        result: FactProbeResult::Mismatch,
+        evidence_hash: "e".repeat(64),
+        duration_ms: 5,
+    });
+    assert!(probed.validate().is_empty(), "{:?}", probed.validate());
 }
 
 #[test]
@@ -643,4 +895,287 @@ fn benchmark_holdout_by_steps() {
         canary: CanaryPartition::Fraction(0.1),
     };
     assert!(set.holdout_ready(), "10 任务 × 30 步 = 300 步达标");
+}
+
+// ---------- 对象契约（docs/03 E） ----------
+
+fn probe() -> Probe {
+    Probe {
+        kind: "exec".into(),
+        spec: "ffmpeg -version".into(),
+        timeout_ms: Some(1000),
+        parse: Some("first_line".into()),
+    }
+}
+
+fn base_fact() -> Fact {
+    Fact {
+        id: "host.portal.screenshot".into(),
+        version: "v1".into(),
+        subject: "tool:ffmpeg".into(),
+        predicate: "version".into(),
+        value: serde_json::json!("6.1.1"),
+        probe: probe(),
+        status: FactStatus::Proposed,
+        trust: Trust::Trusted,
+        source: FactSource::Probe,
+        last_verified: None,
+        evidence: FactEvidence {
+            output_hash: "a".repeat(64),
+            trace_id: Some("tr-1".into()),
+        },
+        lineage: FactLineage {
+            task_id: Some("task-1".into()),
+            step_id: Some("s1".into()),
+            created_at: NaiveDate::from_ymd_opt(2026, 12, 21).unwrap(),
+        },
+        notes: None,
+    }
+}
+
+#[test]
+fn fact_propose_probe_commit_invariants() {
+    let mut f = base_fact();
+    assert!(f.validate().is_empty(), "{:?}", f.validate());
+
+    f.status = FactStatus::Verified;
+    assert!(f.validate().iter().any(|v| v.field == "last_verified"));
+
+    let hash = f.assertion_hash();
+    f.refresh_verified(Utc::now());
+    assert!(f.validate().is_empty(), "{:?}", f.validate());
+    assert_eq!(
+        hash,
+        f.assertion_hash(),
+        "NOOP 只刷 last_verified，不换版本"
+    );
+
+    f.probe.spec = "ffprobe -version".into();
+    assert_ne!(hash, f.assertion_hash(), "探针变更必须换版本");
+
+    let mut external = base_fact();
+    external.source = FactSource::External;
+    assert!(external.validate().iter().any(|v| v.field == "trust"));
+
+    let mut untrusted = base_fact();
+    untrusted.trust = Trust::Untrusted;
+    untrusted.source = FactSource::External;
+    untrusted.status = FactStatus::Verified;
+    untrusted.last_verified = Some(Utc::now());
+    assert!(untrusted.validate().iter().any(|v| v.field == "trust"));
+
+    let mut leaked = base_fact();
+    leaked.value = serde_json::json!({"token": "token=abc"});
+    assert!(leaked.validate().iter().any(|v| v.field == "value"));
+
+    let mut stale = base_fact();
+    stale.mark_stale();
+    assert_eq!(stale.status, FactStatus::Stale);
+}
+
+fn base_self_model() -> SelfModel {
+    let now = Utc::now();
+    SelfModel {
+        id: "self".into(),
+        derived_at: now,
+        source_window: Window {
+            from_ts: now,
+            to_ts: now,
+            trace_count: 120,
+        },
+        capabilities: vec![CapabilityStat {
+            capability_id: "demo-task".into(),
+            version: "v1".into(),
+            runs: 12,
+            success_rate: 0.9,
+            pass_k: Some(0.75),
+            avg_cost: Some(Cost {
+                time_ms: 1400,
+                tokens: 40,
+                steps: 3,
+            }),
+            failure_modes: vec!["ocr_miss".into()],
+            insufficient: false,
+        }],
+        channels: vec![ChannelStat {
+            channel_id: "a11y".into(),
+            success_rate: 0.95,
+            p50_ms: 120,
+            insufficient: false,
+        }],
+        coverage_gaps: vec![CoverageGap {
+            intent_cluster: "网盘下载".into(),
+            actual_usage_accuracy: Some(0.4),
+            sample_n: 8,
+            insufficient: false,
+        }],
+        corruptions: vec![Corruption {
+            capability_id: "demo-task".into(),
+            mismatch: "契约声明只读，实际写了远端状态".into(),
+            evidence_trace_ids: vec!["tr-9".into()],
+        }],
+    }
+}
+
+#[test]
+fn self_model_marks_insufficient_samples() {
+    let mut m = base_self_model();
+    assert!(m.validate().is_empty(), "{:?}", m.validate());
+
+    m.capabilities[0].runs = 0;
+    assert!(m
+        .validate()
+        .iter()
+        .any(|v| v.field == "capabilities[0].insufficient"));
+    m.capabilities[0].insufficient = true;
+    assert!(m.validate().is_empty(), "{:?}", m.validate());
+
+    m.coverage_gaps[0].sample_n = 0;
+    assert!(m
+        .validate()
+        .iter()
+        .any(|v| v.field == "coverage_gaps[0].insufficient"));
+
+    m.corruptions[0].evidence_trace_ids.clear();
+    assert!(m
+        .validate()
+        .iter()
+        .any(|v| v.field == "corruptions[0].evidence_trace_ids"));
+}
+
+fn base_compute_profile(tier: ComputeTier) -> ComputeProfile {
+    ComputeProfile {
+        id: "cloud-strong".into(),
+        backend: "anthropic".into(),
+        model_id: "claude".into(),
+        model_version: "2026-12".into(),
+        tier,
+        context_window: 200_000,
+        cost: Some(ComputeCost {
+            input_per_1k: Some(0.003),
+            output_per_1k: Some(0.015),
+            unit: Some("usd".into()),
+        }),
+        availability: Availability::Available,
+        last_verified: Utc::now(),
+        probe: probe(),
+        notes: None,
+    }
+}
+
+#[test]
+fn compute_profile_only_strong_may_propose_meta() {
+    let strong = base_compute_profile(ComputeTier::Strong);
+    assert!(strong.validate().is_empty(), "{:?}", strong.validate());
+    assert!(strong.can_propose_meta());
+    assert!(!base_compute_profile(ComputeTier::Standard).can_propose_meta());
+    assert!(!base_compute_profile(ComputeTier::Weak).can_propose_meta());
+
+    let mut bad = base_compute_profile(ComputeTier::Strong);
+    bad.context_window = 0;
+    assert!(bad.validate().iter().any(|v| v.field == "context_window"));
+}
+
+fn full_gates(pass: bool) -> Gates {
+    let one = GateResult { pass, detail: None };
+    Gates {
+        constitutional: Some(one.clone()),
+        static_check: Some(one.clone()),
+        replay: Some(one.clone()),
+        statistics: Some(one.clone()),
+        risk: Some(one),
+    }
+}
+
+fn base_decision() -> DecisionRecord {
+    DecisionRecord {
+        decision_id: "d-2026-12-21-001".into(),
+        created_at: Utc::now(),
+        proposal_id: "p-1".into(),
+        target: DecisionTarget {
+            object_type: "capability".into(),
+            id: "demo-task".into(),
+            version_before: None,
+            version_after: None,
+        },
+        tier: EffectTier::U,
+        effect_mode: EffectMode::Auto,
+        gates: Gates {
+            constitutional: Some(GateResult {
+                pass: true,
+                detail: None,
+            }),
+            ..Default::default()
+        },
+        evidence: DecisionEvidence {
+            traces: vec!["tr-1".into()],
+            stats_snapshot: None,
+        },
+        rollback_point: RollbackPoint {
+            reference: "demo-task".into(),
+            version: "v1".into(),
+            how: "能力库回滚到旧版本".into(),
+        },
+        approver: "auto".into(),
+        outcome: DecisionOutcome::Rejected,
+    }
+}
+
+#[test]
+fn decision_record_tier_and_gate_invariants() {
+    let mut d = base_decision();
+    assert!(d.validate().is_empty(), "{:?}", d.validate());
+
+    d.tier = EffectTier::A;
+    assert!(d.validate().iter().any(|v| v.field == "effect_mode"));
+    d.effect_mode = EffectMode::HumanApproved;
+    assert!(d.validate().is_empty(), "{:?}", d.validate());
+
+    let mut applied = base_decision();
+    applied.outcome = DecisionOutcome::Applied;
+    applied.target.version_before = Some("v1".into());
+    applied.target.version_after = Some("v2".into());
+    assert!(applied.validate().iter().any(|v| v.field == "gates"));
+    applied.gates = full_gates(true);
+    assert!(applied.validate().is_empty(), "{:?}", applied.validate());
+    applied.gates.statistics = Some(GateResult {
+        pass: false,
+        detail: Some("回归".into()),
+    });
+    assert!(applied.validate().iter().any(|v| v.field == "gates"));
+
+    let mut no_rollback = base_decision();
+    no_rollback.rollback_point.how = String::new();
+    assert!(no_rollback
+        .validate()
+        .iter()
+        .any(|v| v.field == "rollback_point"));
+}
+
+#[test]
+fn capacity_trio_defaults_and_retire_rule() {
+    let trio = CapacityTrio::contract_default();
+    assert!(trio.validate().is_empty(), "{:?}", trio.validate());
+    assert_eq!(trio.n_min_tasks, 30);
+    assert_eq!(trio.n_min_steps, 300);
+    assert!(trio.tau.is_none(), "τ 未标定不写未核实数字");
+    assert!(!trio.should_retire(Some(0.1), 100, 1000), "τ 未标定不退役");
+
+    assert!(trio.has_min_evidence(30, 0));
+    assert!(trio.has_min_evidence(0, 300));
+    assert!(!trio.has_min_evidence(29, 299));
+
+    assert_eq!(CAPACITY_SAFETY_CAP, 40);
+    assert!(trio.within_safety_cap(CAPACITY_SAFETY_CAP));
+    assert!(!trio.within_safety_cap(CAPACITY_SAFETY_CAP + 1));
+
+    let mut calibrated = trio.clone();
+    calibrated.tau = Some(0.5);
+    assert!(calibrated.should_retire(Some(0.4), 30, 0));
+    assert!(
+        !calibrated.should_retire(Some(0.4), 10, 10),
+        "样本不足不退役"
+    );
+    assert!(!calibrated.should_retire(Some(0.6), 30, 0));
+    assert!(!calibrated.should_retire(None, 30, 0));
 }
