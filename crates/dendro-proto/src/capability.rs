@@ -217,6 +217,11 @@ pub struct Capability {
     pub env_fingerprint: EnvFingerprint,
     #[serde(default)]
     pub entries: Vec<Entry>,
+    /// 前提 Fact id 列表（docs/03 A.1，v2.1，默认空）：Fact 转 stale 时，
+    /// 依赖它的 active 能力必须转 suspect（`CapabilityStore::mark_suspect_by_fact`）。
+    /// 旧版 JSON 无此字段，靠 serde default 向后兼容。
+    #[serde(default)]
+    pub depends_on_facts: Vec<String>,
 }
 
 impl Capability {
@@ -345,6 +350,13 @@ impl Capability {
         }
         for (i, entry) in self.entries.iter().enumerate() {
             scan_text(&entry.text, &format!("entries[{i}].text"), &mut out);
+        }
+        for (i, fact_id) in self.depends_on_facts.iter().enumerate() {
+            let field = format!("depends_on_facts[{i}]");
+            scan_text(fact_id, &field, &mut out);
+            if !crate::common::object_id_ok(fact_id) {
+                out.push(Violation::new(field, "必须是合法 Fact id（docs/03 A.1）"));
+            }
         }
         out
     }

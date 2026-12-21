@@ -2,17 +2,18 @@
 //!
 //! 布局：`<root>/<id>/versions/<hash>.json`、`<root>/<id>/current`、`<root>/<id>/audit.jsonl`。
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
-use dendro_proto::{Capability, CapabilityStatus, CapacityTrio};
+use dendro_proto::{Capability, CapabilityStatus, CapacityTrio, PolicyConfig};
 use serde::Serialize;
 
 use crate::error::{Result, StoreError};
 
 /// active + shadow 安全上限（docs/03 A.2 / E.5）：只控方差不控均值，主控为容量三件套。
+/// 运行期实际阈值来自注入的 `PolicyConfig::capability_active_limit`（docs/03 F）。
 pub const CAPACITY_LIMIT: usize = dendro_proto::CAPACITY_SAFETY_CAP;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,13 +38,39 @@ struct AuditRec<'a> {
 
 pub struct CapabilityStore {
     root: PathBuf,
+    policy: PolicyConfig,
 }
 
 impl CapabilityStore {
+    /// 兼容入口：等价于 `with_policy(root, PolicyConfig::default())`。
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
+        Self::with_policy(root, PolicyConfig::default())
+    }
+
+    /// 注入元参数配置（docs/03 F）；非法配置拒绝打开。
+    pub fn with_policy(root: impl Into<PathBuf>, policy: PolicyConfig) -> Result<Self> {
+        let violations = policy.validate();
+        if !violations.is_empty() {
+            return Err(StoreError::invalid("PolicyConfig", violations));
+        }
         let root = root.into();
         fs::create_dir_all(&root)?;
-        Ok(Self { root })
+        Ok(Self { root, policy })
+    }
+
+    pub fn policy(&self) -> &PolicyConfig {
+        &self.policy
+    }
+
+    fn write_durable(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        let mut file = File::create(path)?;
+        file.write_all(bytes)?;
+        if self.policy.fsync_on_write {
+            file.sync_all()?;
+        } else {
+            file.flush()?;
+        }
+        Ok(())
     }
 
     fn cap_dir(&self, id: &str) -> PathBuf {
@@ -77,10 +104,11 @@ impl CapabilityStore {
                 .current(&cap.id)
                 .map(|c| !c.status.counts_capacity())
                 .unwrap_or(true)
-            && self.capacity_used()? >= CAPACITY_LIMIT
+            && self.capacity_used()? >= self.policy.capability_active_limit
         {
             return Err(StoreError::Capacity(format!(
-                "active+shadow 已达安全上限 {CAPACITY_LIMIT}（docs/03 A.2）"
+                "active+shadow 已达安全上限 {}（docs/03 A.2）",
+                self.policy.capability_active_limit
             )));
         }
         self.gate0(cap)?;
@@ -88,8 +116,8 @@ impl CapabilityStore {
         let mut stored = cap.clone();
         stored.version = hash.clone();
         fs::create_dir_all(self.version_dir(&cap.id))?;
-        fs::write(&version_file, serde_json::to_vec_pretty(&stored)?)?;
-        fs::write(self.current_file(&cap.id), &hash)?;
+        self.write_durable(&version_file, &serde_json::to_vec_pretty(&stored)?)?;
+        self.write_durable(&self.current_file(&cap.id), hash.as_bytes())?;
         self.audit(
             AuditRec {
                 op: "put",
@@ -177,14 +205,18 @@ impl CapabilityStore {
                 violations,
             ));
         }
-        if status.counts_capacity() && !was_counting && self.capacity_used()? >= CAPACITY_LIMIT {
+        if status.counts_capacity()
+            && !was_counting
+            && self.capacity_used()? >= self.policy.capability_active_limit
+        {
             return Err(StoreError::Capacity(format!(
-                "active+shadow 已达安全上限 {CAPACITY_LIMIT}（docs/03 A.2）"
+                "active+shadow 已达安全上限 {}（docs/03 A.2）",
+                self.policy.capability_active_limit
             )));
         }
-        fs::write(
-            self.version_dir(id).join(format!("{version}.json")),
-            serde_json::to_vec_pretty(&cap)?,
+        self.write_durable(
+            &self.version_dir(id).join(format!("{version}.json")),
+            &serde_json::to_vec_pretty(&cap)?,
         )?;
         self.audit(
             AuditRec {
@@ -209,7 +241,7 @@ impl CapabilityStore {
         by: &str,
     ) -> Result<Capability> {
         self.get(id, to_version)?;
-        fs::write(self.current_file(id), to_version)?;
+        self.write_durable(&self.current_file(id), to_version.as_bytes())?;
         self.audit(
             AuditRec {
                 op: "rollback",
@@ -272,6 +304,50 @@ impl CapabilityStore {
         Ok(out)
     }
 
+    /// Fact 转 stale 后的依赖传播（docs/03 A.2「事实依赖传播」）：
+    /// 所有 `active` 且 `depends_on_facts` 含 `fact_id` 的能力转 `suspect`，
+    /// 各自审计留痕（原因 + `fact:<id>` 来源），返回受影响能力 id（升序）。
+    pub fn mark_suspect_by_fact(&mut self, fact_id: &str, reason: &str) -> Result<Vec<String>> {
+        let mut affected = Vec::new();
+        for id in self.ids()? {
+            let Ok(cap) = self.current(&id) else {
+                continue;
+            };
+            if cap.status != CapabilityStatus::Active
+                || !cap.depends_on_facts.iter().any(|f| f == fact_id)
+            {
+                continue;
+            }
+            let mut updated = cap.clone();
+            updated.status = CapabilityStatus::Suspect;
+            let violations = updated.validate();
+            if !violations.is_empty() {
+                return Err(StoreError::invalid(
+                    format!("能力 {id} 因事实 {fact_id} 转 suspect"),
+                    violations,
+                ));
+            }
+            // status 不进内容哈希，仍写回原版本文件（与 set_status 同口径）。
+            self.write_durable(
+                &self.version_dir(&id).join(format!("{}.json", cap.version)),
+                &serde_json::to_vec_pretty(&updated)?,
+            )?;
+            self.audit(
+                AuditRec {
+                    op: "suspect",
+                    version: &cap.version,
+                    status: Some(CapabilityStatus::Suspect),
+                    at: Utc::now(),
+                    reason: Some(reason),
+                    by: Some(&format!("fact:{fact_id}")),
+                },
+                &id,
+            )?;
+            affected.push(id);
+        }
+        Ok(affected)
+    }
+
     pub fn audit_path(&self, id: &str) -> PathBuf {
         self.audit_file(id)
     }
@@ -285,7 +361,11 @@ impl CapabilityStore {
             .append(true)
             .open(self.audit_file(id))?;
         file.write_all(line.as_bytes())?;
-        file.flush()?;
+        if self.policy.fsync_on_write {
+            file.sync_all()?;
+        } else {
+            file.flush()?;
+        }
         Ok(())
     }
 }

@@ -129,11 +129,16 @@ impl BenchmarkSet {
         out
     }
 
-    /// 晋升判定样本下限：holdout 任务 ≥30（或步骤 ≥300）。
+    /// 晋升判定样本下限：holdout 任务 ≥30（或步骤 ≥300）；阈值取自默认 PolicyConfig。
     pub fn holdout_ready(&self) -> bool {
+        self.holdout_ready_with(&crate::PolicyConfig::default())
+    }
+
+    /// 同 `holdout_ready`，阈值由注入的 PolicyConfig 给定（docs/03 F）。
+    pub fn holdout_ready_with(&self, policy: &crate::PolicyConfig) -> bool {
         let tasks = self.holdout.len();
         let steps: u32 = self.holdout.iter().map(|b| b.steps).sum();
-        tasks >= 30 || steps >= 300
+        tasks >= policy.holdout_min_tasks || steps as usize >= policy.holdout_min_steps
     }
 
     /// 门禁可用：无 stale fixture 且校验通过。

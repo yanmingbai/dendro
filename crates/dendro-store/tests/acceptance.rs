@@ -95,6 +95,7 @@ fn base_cap() -> Capability {
         lineage: Lineage::default(),
         env_fingerprint: EnvFingerprint::default(),
         entries: vec![],
+        depends_on_facts: vec![],
     }
 }
 
@@ -985,4 +986,260 @@ fn capacity_trio_retire_candidates() {
         vec!["cap-weak".to_string()],
         "样本不足 N_min 不退役"
     );
+}
+
+// ---------- 元参数配置注入（docs/03 F，v2.1） ----------
+
+#[test]
+fn policy_injection_enforces_limits_and_rejects_invalid() {
+    let dir = tempdir().unwrap();
+
+    // 非法配置（0 值）拒绝打开
+    let bad = PolicyConfig {
+        capability_active_limit: 0,
+        ..PolicyConfig::default()
+    };
+    assert!(matches!(
+        CapabilityStore::with_policy(dir.path().join("caps"), bad),
+        Err(StoreError::Invalid { .. })
+    ));
+    let bad2 = PolicyConfig {
+        pass_k: 0,
+        ..PolicyConfig::default()
+    };
+    assert!(matches!(
+        ProposalStore::with_policy(dir.path().join("proposals.jsonl"), bad2),
+        Err(StoreError::Invalid { .. })
+    ));
+
+    // 注入的能力上限取代编译期 40
+    let small = PolicyConfig {
+        capability_active_limit: 2,
+        ..PolicyConfig::default()
+    };
+    let mut caps = CapabilityStore::with_policy(dir.path().join("caps"), small).unwrap();
+    assert_eq!(caps.policy().capability_active_limit, 2);
+    for i in 0..2 {
+        let mut cap = base_cap();
+        cap.id = format!("cap-p{i}");
+        cap.intent = vec![format!("意图 {i}")];
+        cap.status = CapabilityStatus::Active;
+        assert_eq!(caps.put(&cap).unwrap(), CapabilityPutOutcome::Stored);
+    }
+    let mut over = base_cap();
+    over.id = "cap-over".into();
+    over.intent = vec!["超容量意图".into()];
+    over.status = CapabilityStatus::Active;
+    let err = caps.put(&over).unwrap_err();
+    assert!(matches!(err, StoreError::Capacity(_)), "{err}");
+
+    // 注入的待批队列上限取代编译期 5
+    let strict = PolicyConfig {
+        proposal_pending_limit: 1,
+        ..PolicyConfig::default()
+    };
+    let mut proposals =
+        ProposalStore::with_policy(dir.path().join("strict.jsonl"), strict).unwrap();
+    assert_eq!(
+        proposals.put(&valid_proposal("p-1")).unwrap(),
+        ProposalPutOutcome::Stored
+    );
+    let err = proposals.put(&valid_proposal("p-2")).unwrap_err();
+    assert!(matches!(err, StoreError::Capacity(_)), "{err}");
+
+    // open() 兼容入口 = 默认配置
+    let compat = CapabilityStore::open(dir.path().join("compat")).unwrap();
+    assert_eq!(compat.policy(), &PolicyConfig::default());
+    assert_eq!(
+        PolicyConfig::default().capability_active_limit,
+        CAPACITY_LIMIT
+    );
+}
+
+#[test]
+fn fsync_on_write_persists_and_reopens() {
+    let dir = tempdir().unwrap();
+    let policy = PolicyConfig {
+        fsync_on_write: true,
+        ..PolicyConfig::default()
+    };
+    {
+        let mut caps =
+            CapabilityStore::with_policy(dir.path().join("caps"), policy.clone()).unwrap();
+        let mut cap = base_cap();
+        cap.status = CapabilityStatus::Active;
+        caps.put(&cap).unwrap();
+        let mut proposals =
+            ProposalStore::with_policy(dir.path().join("proposals.jsonl"), policy.clone()).unwrap();
+        proposals.put(&valid_proposal("p-fsync")).unwrap();
+    }
+    // 重开后数据完整
+    let caps = CapabilityStore::with_policy(dir.path().join("caps"), policy.clone()).unwrap();
+    assert_eq!(
+        caps.current("demo-task").unwrap().status,
+        CapabilityStatus::Active
+    );
+    let proposals = ProposalStore::with_policy(dir.path().join("proposals.jsonl"), policy).unwrap();
+    assert_eq!(proposals.proposal_ids(), vec!["p-fsync".to_string()]);
+}
+
+// ---------- 静态工具登记（docs/03 G，v2.1） ----------
+
+fn tool(id: &str) -> ToolEntry {
+    ToolEntry {
+        id: id.into(),
+        provider: "cli".into(),
+        path: format!("/usr/bin/{id}"),
+        version: Some("1.0.0".into()),
+        installed_via: Some("apt".into()),
+        installed_at: Some(NaiveDate::from_ymd_opt(2026, 12, 21).unwrap()),
+        purpose: Some(format!("{id} 工具")),
+        last_seen: Some(Utc::now()),
+        evidence_cmd: Some(format!("{id} --version")),
+    }
+}
+
+#[test]
+fn tool_registry_register_dedupe_update_and_reopen() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("tools.json");
+    let mut reg = ToolRegistry::open(&path).unwrap();
+    assert!(reg.is_empty());
+
+    let t = tool("sqlite3");
+    assert_eq!(reg.register(&t).unwrap(), ToolPutOutcome::Stored);
+    assert_eq!(
+        reg.register(&t).unwrap(),
+        ToolPutOutcome::Duplicate,
+        "同内容幂等"
+    );
+    let mut bumped = t.clone();
+    bumped.version = Some("3.46.1".into());
+    assert_eq!(reg.register(&bumped).unwrap(), ToolPutOutcome::Updated);
+    assert_eq!(
+        reg.get("sqlite3").unwrap().version.as_deref(),
+        Some("3.46.1")
+    );
+    assert_eq!(reg.len(), 1);
+
+    // 非法条目拒绝注册
+    let mut bad = tool("Bad ID");
+    bad.id = "Bad ID".into();
+    let err = reg.register(&bad).unwrap_err();
+    assert!(matches!(err, StoreError::Invalid { .. }), "{err}");
+
+    // 重开回放
+    let reopened = ToolRegistry::open(&path).unwrap();
+    assert_eq!(reopened.ids(), vec!["sqlite3".to_string()]);
+    assert_eq!(reopened.get("sqlite3").unwrap(), &bumped);
+}
+
+#[test]
+fn static_tools_do_not_consume_capability_capacity() {
+    let dir = tempdir().unwrap();
+
+    // 宿主实测 41 条在册 CLI（docs/00 §11）全部静态登记
+    let mut reg = ToolRegistry::open(dir.path().join("tools.json")).unwrap();
+    for i in 0..41 {
+        let id = format!("cli-tool-{i:02}");
+        assert_eq!(reg.register(&tool(&id)).unwrap(), ToolPutOutcome::Stored);
+    }
+    assert_eq!(reg.len(), 41);
+
+    // 能力库容量未被占用：默认策略（上限 40）下新进化能力照常入库
+    let mut caps = CapabilityStore::open(dir.path().join("caps")).unwrap();
+    assert_eq!(caps.capacity_used().unwrap(), 0);
+    let mut cap = base_cap();
+    cap.status = CapabilityStatus::Active;
+    assert_eq!(caps.put(&cap).unwrap(), CapabilityPutOutcome::Stored);
+
+    // 可进化能力超过 capability_active_limit 仍被正确拒绝（用注入上限 2 验证同一代码路径）
+    let small = PolicyConfig {
+        capability_active_limit: 2,
+        ..PolicyConfig::default()
+    };
+    let mut tiny = CapabilityStore::with_policy(dir.path().join("tiny"), small).unwrap();
+    for i in 0..2 {
+        let mut c = base_cap();
+        c.id = format!("evo-{i}");
+        c.intent = vec![format!("进化意图 {i}")];
+        c.status = CapabilityStatus::Active;
+        tiny.put(&c).unwrap();
+    }
+    let mut over = base_cap();
+    over.id = "evo-over".into();
+    over.intent = vec!["第三条进化意图".into()];
+    over.status = CapabilityStatus::Active;
+    let err = tiny.put(&over).unwrap_err();
+    assert!(matches!(err, StoreError::Capacity(_)), "{err}");
+}
+
+// ---------- 事实 stale → 能力 suspect 传播（docs/03 A.2，v2.1） ----------
+
+#[test]
+fn fact_stale_propagates_to_dependent_capabilities() {
+    let dir = tempdir().unwrap();
+    let mut facts = FactStore::open(dir.path().join("facts")).unwrap();
+    let mut caps = CapabilityStore::open(dir.path().join("caps")).unwrap();
+
+    let fact = base_fact();
+    facts.put(&fact).unwrap();
+    facts.verify(&fact.id, Utc::now(), "probe").unwrap();
+
+    // 依赖该事实的 active 能力
+    let mut dependent = base_cap();
+    dependent.id = "cap-dependent".into();
+    dependent.intent = vec!["依赖 portal a11y".into()];
+    dependent.status = CapabilityStatus::Active;
+    dependent.depends_on_facts = vec![fact.id.clone()];
+    caps.put(&dependent).unwrap();
+
+    // 不依赖该事实的 active 能力
+    let mut independent = base_cap();
+    independent.id = "cap-independent".into();
+    independent.intent = vec!["不依赖任何事实".into()];
+    independent.status = CapabilityStatus::Active;
+    caps.put(&independent).unwrap();
+
+    // 探针结果与断言不一致 → stale → 传播
+    facts
+        .mark_stale(&fact.id, "探针结果不一致", "probe")
+        .unwrap();
+    let affected = caps
+        .mark_suspect_by_fact(&fact.id, "事实 host.portal.a11y 转 stale")
+        .unwrap();
+    assert_eq!(affected, vec!["cap-dependent".to_string()]);
+
+    assert_eq!(
+        caps.current("cap-dependent").unwrap().status,
+        CapabilityStatus::Suspect,
+        "依赖能力转 suspect"
+    );
+    assert_eq!(
+        caps.current("cap-independent").unwrap().status,
+        CapabilityStatus::Active,
+        "无依赖能力不受影响"
+    );
+
+    // 审计留痕：原因 + fact 来源可溯源
+    let audit = std::fs::read_to_string(caps.audit_path("cap-dependent")).unwrap();
+    assert!(audit.contains("\"op\":\"suspect\""), "{audit}");
+    assert!(audit.contains("转 stale"), "{audit}");
+    assert!(
+        audit.contains(&format!("\"by\":\"fact:{}\"", fact.id)),
+        "{audit}"
+    );
+
+    // suspect 不再占容量；重复传播幂等（已非 active）
+    assert_eq!(caps.capacity_used().unwrap(), 1);
+    assert!(caps
+        .mark_suspect_by_fact(&fact.id, "再次传播")
+        .unwrap()
+        .is_empty());
+
+    // 未知事实 id：无影响、不报错
+    assert!(caps
+        .mark_suspect_by_fact("no.such.fact", "无关")
+        .unwrap()
+        .is_empty());
 }

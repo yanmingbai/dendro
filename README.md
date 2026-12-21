@@ -1,6 +1,6 @@
 # 年轮 · dendro
 
-> 状态：**方案阶段，尚未开工**（2026-12-12）
+> 状态：**底座已落地**（2026-12-21 更新）：M0 通道实测与 M1 契约/trace 底座已验收（docs/08 §9–§10）；v3 契约（五类对象 + 28 种 trace 事件）与存储层已实现为代码（`crates/dendro-proto`、`crates/dendro-store`），`cargo test --workspace` **60 个测试全绿**；七步主线的执行体（内核四原语、探针、SelfModel 派生、门禁评估机器）待开工（docs/00 §8）。
 > 环境基线：Pop!_OS 26.04 / COSMIC（Wayland），双屏。
 
 ## 名字由来
@@ -36,28 +36,30 @@
 | [docs/05-决策记录.md](docs/05-决策记录.md) | 原 16 项 + E/F/G/H/I/J 组已拍板参数及理由、待批清单、仍待定项 |
 | [docs/06-开发指南.md](docs/06-开发指南.md) | 目录结构、模块职责、开发顺序、验收标准、测试策略 |
 | [docs/07-术语表.md](docs/07-术语表.md) | 统一术语 |
-| [docs/08-实测记录.md](docs/08-实测记录.md) | 宿主与无人值守通道实测（S1–S4）：数字、结论、未测项 |
+| [docs/08-实测记录.md](docs/08-实测记录.md) | 宿主与无人值守实测（S1–S4）、M0 通道 spike、M1 底座验收、v3 文献证据：数字、结论、未测项 |
 
 ## 已定关键参数（详见 docs/05）
 
 项目位置 `~/Projects/dendro`；首个交付物 = 契约 + trace 底座（含半天能力 spike）；中止热键 `Ctrl+Alt+Esc`；预算 10 分钟 / 50k token / 并发 1 / 进化预算 ≤ 节省额 10%；风险 R0–R3（R3 不得自动执行）；晋升门槛连续 20 次成功且零事故、事故即降级；trace 保留 90 天；审批用叠加层一键批准；降级链 `cli → dom → a11y → uinput → 视觉兜底 → human`；MCP 后补（核心协议先行，2–4 周后冻结 3–5 个工具）；默认权限档 T2（除 sudo 外全部，sudo 永不自动）；摩擦信号可实时生成提案；统计门槛用 holdout + 95% 置信区间；无人值守默认关、显式开、7 天硬上限、到期自动续期一次（J 组）。
 
-## 开工顺序
+## 开工顺序与当前进度
 
-1. 契约 + trace 底座（含半天能力 spike）
-2. GUI 通道（感知 + 输入）
-3. 能力对象与剧本库（兼作基准集）
-4. 评估与选择
-5. 元学习算子（参数化 / 修复 / 蒸馏）
-6. 自主性晋升
-7. 更多通道
-8. 复盘轨道（与 1–3 并行）
+主线为 v3 七步（docs/00 §8，2026-12-21 拍板）：① 内核四原语 + DecisionRecord → ② Fact 层 + 探针 → ③ SelfModel + 三条自发现通道 → ④ 能力资产改造 → ⑤ 评估 v2 → ⑥ 睡眠整合 → ⑦ 多后端路由 + 元层开放。
 
-**当前只差一句"开工"指令**（待批清单已清零，见 [docs/05-决策记录.md](docs/05-决策记录.md)「待批清单」）。里程碑与验收标准见 [docs/06-开发指南.md](docs/06-开发指南.md)。
+已落地：七步所需的**契约与存储底座**——五类对象（Fact / Capability / SelfModel / ComputeProfile / DecisionRecord）+ 提案 / 通道 / 权限 / 基准集契约 + 8 个存储（append-only trace、版本化能力库、提案库等）+ 元参数配置 `PolicyConfig` + 静态工具登记 `ToolRegistry` + GWT 工作空间契约（docs/03 F–H）；M0 通道四项 spike 实测完成（docs/08 §9）。待开工：全部执行体（探针运行、门禁评估、派生器、守护进程、CLI）。
 
-## 目录结构（规划）
+里程碑与验收标准（数字化）见 [docs/06-开发指南.md](docs/06-开发指南.md)。
 
-代码目录在开工时创建，结构见 [docs/06-开发指南.md](docs/06-开发指南.md) §1。
+## 目录结构（现状）
+
+```
+crates/dendro-proto    # 契约层：五类对象 / 提案 / 通道 / 权限 / 28 trace 事件 / 基准集 / PolicyConfig / GWT 工作空间
+crates/dendro-store    # 存储层：trace / 能力 / 提案 / 事实 / 决策 / SelfModel / ComputeProfile / 基准集 / 工具登记
+spikes/m0-*            # M0 通道实测（AT-SPI / uinput / portal / layer-shell），原始输出在 spikes/*/out/
+docs/                  # 设计文档 00–08
+```
+
+其余 crate（expr / channels / world / planner / evolve / govern / dendrod-* / cli）与 packaging 为规划，见 [docs/06-开发指南.md](docs/06-开发指南.md) §1。
 
 ## 工程规约
 

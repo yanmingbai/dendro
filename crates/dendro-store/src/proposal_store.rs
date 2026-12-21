@@ -9,11 +9,13 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
-use dendro_proto::{Proposal, ProposalStatus};
+use dendro_proto::{PolicyConfig, Proposal, ProposalStatus};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, StoreError};
 
+/// 待批队列（draft / validated / approved）上限；运行期实际阈值来自
+/// 注入的 `PolicyConfig::proposal_pending_limit`（docs/03 F）。
 pub const OPEN_QUEUE_LIMIT: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,12 +56,23 @@ enum JournalRec {
 
 pub struct ProposalStore {
     path: PathBuf,
+    policy: PolicyConfig,
     entries: HashMap<String, Vec<StoredProposal>>,
     transitions: HashMap<String, Vec<Transition>>,
 }
 
 impl ProposalStore {
+    /// 兼容入口：等价于 `with_policy(path, PolicyConfig::default())`。
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
+        Self::with_policy(path, PolicyConfig::default())
+    }
+
+    /// 注入元参数配置（docs/03 F）；非法配置拒绝打开。
+    pub fn with_policy(path: impl Into<PathBuf>, policy: PolicyConfig) -> Result<Self> {
+        let violations = policy.validate();
+        if !violations.is_empty() {
+            return Err(StoreError::invalid("PolicyConfig", violations));
+        }
         let path = path.into();
         if let Some(dir) = path.parent() {
             if !dir.as_os_str().is_empty() {
@@ -68,11 +81,16 @@ impl ProposalStore {
         }
         let mut store = Self {
             path,
+            policy,
             entries: HashMap::new(),
             transitions: HashMap::new(),
         };
         store.replay()?;
         Ok(store)
+    }
+
+    pub fn policy(&self) -> &PolicyConfig {
+        &self.policy
     }
 
     fn replay(&mut self) -> Result<()> {
@@ -129,7 +147,11 @@ impl ProposalStore {
             .append(true)
             .open(&self.path)?;
         file.write_all(line.as_bytes())?;
-        file.flush()?;
+        if self.policy.fsync_on_write {
+            file.sync_all()?;
+        } else {
+            file.flush()?;
+        }
         Ok(())
     }
 
@@ -148,9 +170,10 @@ impl ProposalStore {
             }
         }
         let is_new = !self.entries.contains_key(&proposal.proposal_id);
-        if is_new && self.open_queue_len() >= OPEN_QUEUE_LIMIT {
+        if is_new && self.open_queue_len() >= self.policy.proposal_pending_limit {
             return Err(StoreError::Capacity(format!(
-                "待批队列已达上限 {OPEN_QUEUE_LIMIT}（docs/03 C.2）"
+                "待批队列已达上限 {}（docs/03 C.2）",
+                self.policy.proposal_pending_limit
             )));
         }
         self.append(&JournalRec::Put {

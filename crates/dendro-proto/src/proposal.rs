@@ -203,7 +203,7 @@ pub struct ProposalValidation {
 }
 
 fn default_pass_k() -> u32 {
-    3
+    crate::PolicyConfig::default().pass_k as u32
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -106,6 +106,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dendro-runtime"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "dendro-proto",
+ "dendro-store",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "dendro-store"
 version = "0.1.0"
 dependencies = [

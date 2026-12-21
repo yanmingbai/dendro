@@ -9,8 +9,11 @@ pub mod channel;
 pub mod common;
 pub mod objects;
 pub mod permission;
+pub mod policy;
 pub mod proposal;
+pub mod tool;
 pub mod trace;
+pub mod workspace;
 
 pub use benchmark::{BenchItem, BenchmarkSet, CanaryPartition, Fixture};
 pub use capability::{
@@ -32,12 +35,15 @@ pub use permission::{
     Decision, Deny, Grant, GrantMode, PermissionFile, Quota, Scope, ScopeKind, SudoMode,
     SudoPolicy, Tier,
 };
+pub use policy::PolicyConfig;
 pub use proposal::{
     Approval, ApprovalReq, Authority, Canary, EffectTier, Evidence, ExpectedGain, Operator,
     Proposal, ProposalBudget, ProposalStatus, ProposalValidation, Rollback, Split, Target,
     TargetKind,
 };
+pub use tool::ToolEntry;
 pub use trace::*;
+pub use workspace::{CandidateProposal, SuggestedAction, WorkspaceSnapshot};
 
 /// 事件 schema 版本：v2 新增 5 个事件（docs/04 §3）。
 pub const SCHEMA_VERSION: &str = "2";

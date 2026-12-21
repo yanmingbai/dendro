@@ -155,8 +155,8 @@ pub fn find_forbidden_markers(text: &str) -> Vec<&'static str> {
 
 /// 对象稳定标识：非空，小写字母 / 数字 / `-` / `.` / `_`，首尾不为分隔符。
 ///
-/// docs/03 E.1 把 Fact 的 `id` 写作 kebab-case，示例却是 `host.portal.screenshot`；
-/// 此处按示例放宽到点分标识，kebab-only 的口径差异见交付说明。
+/// 口径与 docs/03 E.1（05 M5）一致：点分 / 连字符标识（如 `host.portal.screenshot`）。
+/// 能力 id 另用更严的 kebab-case（`kebab_ok`，docs/03 A.1）。
 pub fn object_id_ok(s: &str) -> bool {
     if s.is_empty() || s.starts_with(['-', '.', '_']) || s.ends_with(['-', '.', '_']) {
         return false;

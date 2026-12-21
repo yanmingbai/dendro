@@ -44,6 +44,7 @@ fn base_cap() -> Capability {
         lineage: Lineage::default(),
         env_fingerprint: EnvFingerprint::default(),
         entries: vec![],
+        depends_on_facts: vec![],
     }
 }
 
@@ -1178,4 +1179,282 @@ fn capacity_trio_defaults_and_retire_rule() {
     );
     assert!(!calibrated.should_retire(Some(0.6), 30, 0));
     assert!(!calibrated.should_retire(None, 30, 0));
+}
+
+// ---------- 元参数配置（docs/03 F，v2.1） ----------
+
+#[test]
+fn policy_defaults_match_contract_numbers() {
+    let p = PolicyConfig::default();
+    assert!(p.validate().is_empty(), "{:?}", p.validate());
+    assert_eq!(p.capability_active_limit, CAPACITY_SAFETY_CAP);
+    assert_eq!(p.capability_active_limit, 40, "docs/03 A.2 安全上限");
+    assert_eq!(p.proposal_pending_limit, 5, "docs/03 C.2 待批队列");
+    assert_eq!(p.holdout_min_tasks, 30, "docs/04 §13");
+    assert_eq!(p.holdout_min_steps, 300, "docs/04 §13");
+    assert_eq!(p.pass_k, 3, "pass^k 默认 k=3");
+    assert!(!p.fsync_on_write, "默认不 fsync（docs/08 §10.3）");
+    assert_eq!(
+        p.schema_version,
+        dendro_proto::schema_major(SCHEMA_VERSION).unwrap()
+    );
+}
+
+#[test]
+fn policy_rejects_zero_thresholds_and_roundtrips() {
+    for zero in [
+        |p: &mut PolicyConfig| p.capability_active_limit = 0,
+        |p: &mut PolicyConfig| p.proposal_pending_limit = 0,
+        |p: &mut PolicyConfig| p.holdout_min_tasks = 0,
+        |p: &mut PolicyConfig| p.holdout_min_steps = 0,
+        |p: &mut PolicyConfig| p.pass_k = 0,
+        |p: &mut PolicyConfig| p.schema_version = 0,
+    ] {
+        let mut p = PolicyConfig::default();
+        zero(&mut p);
+        assert!(!p.validate().is_empty(), "0 值阈值必须被拒");
+    }
+    let p = PolicyConfig {
+        capability_active_limit: 10,
+        fsync_on_write: true,
+        ..PolicyConfig::default()
+    };
+    let back: PolicyConfig = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+    assert_eq!(back, p, "PolicyConfig roundtrip");
+}
+
+// ---------- 能力依赖 Fact 边（docs/03 A.1，v2.1） ----------
+
+#[test]
+fn capability_depends_on_facts_validation_and_legacy_json() {
+    let cap = base_cap();
+    // 旧版 JSON（无 depends_on_facts 字段）必须 100% 向后兼容
+    let mut legacy = serde_json::to_value(&cap).unwrap();
+    legacy.as_object_mut().unwrap().remove("depends_on_facts");
+    let back: Capability = serde_json::from_value(legacy).unwrap();
+    assert!(back.depends_on_facts.is_empty(), "缺省为空");
+    assert!(back.validate().is_empty());
+
+    // 合法点分 / 连字符 Fact id
+    let mut dep = base_cap();
+    dep.depends_on_facts = vec!["host.portal.screenshot".into(), "env-ffmpeg".into()];
+    assert!(dep.validate().is_empty(), "{:?}", dep.validate());
+
+    // 非法 id 拒绝
+    let mut bad = base_cap();
+    bad.depends_on_facts = vec!["Bad ID".into()];
+    assert!(bad
+        .validate()
+        .iter()
+        .any(|v| v.field == "depends_on_facts[0]"));
+
+    // 凭据标记扫描覆盖依赖边
+    let mut leak = base_cap();
+    leak.depends_on_facts = vec!["host.api_key.path".into()];
+    assert!(leak
+        .validate()
+        .iter()
+        .any(|v| v.field == "depends_on_facts[0]" && v.message.contains("凭据")));
+
+    // depends_on_facts 属于"定义"：变更必须换内容哈希
+    assert_ne!(
+        base_cap().content_hash(),
+        dep.content_hash(),
+        "依赖边变化 → 新版本（A.2）"
+    );
+}
+
+// ---------- 静态工具登记（docs/03 G，v2.1） ----------
+
+fn base_tool(id: &str) -> ToolEntry {
+    ToolEntry {
+        id: id.into(),
+        provider: "cli".into(),
+        path: format!("/usr/bin/{id}"),
+        version: Some("1.0.0".into()),
+        installed_via: Some("apt".into()),
+        installed_at: Some(NaiveDate::from_ymd_opt(2026, 12, 21).unwrap()),
+        purpose: Some("示例工具".into()),
+        last_seen: Some(Utc::now()),
+        evidence_cmd: Some(format!("{id} --version")),
+    }
+}
+
+#[test]
+fn tool_entry_validation_and_hash() {
+    let tool = base_tool("sqlite3");
+    assert!(tool.validate().is_empty(), "{:?}", tool.validate());
+
+    let mut bad = tool.clone();
+    bad.id = "Bad ID".into();
+    assert!(bad.validate().iter().any(|v| v.field == "id"));
+
+    let mut empty = tool.clone();
+    empty.provider = "  ".into();
+    assert!(empty.validate().iter().any(|v| v.field == "provider"));
+    empty.provider = "cli".into();
+    empty.path = "".into();
+    assert!(empty.validate().iter().any(|v| v.field == "path"));
+
+    // 凭据标记扫描覆盖全部文本字段
+    let mut leak = tool.clone();
+    leak.purpose = Some("store api_key rotation".into());
+    assert!(leak.validate().iter().any(|v| v.field == "purpose"));
+    let mut leak2 = tool.clone();
+    leak2.evidence_cmd = Some("curl -H 'Authorization: x'".into());
+    assert!(leak2.validate().iter().any(|v| v.field == "evidence_cmd"));
+
+    // 内容哈希随内容变化（clone 后仅改 version）
+    let mut changed = tool.clone();
+    changed.version = Some("1.0.1".into());
+    assert_ne!(tool.content_hash(), changed.content_hash());
+    assert_eq!(
+        tool.content_hash(),
+        tool.clone().content_hash(),
+        "同内容同哈希（登记表去重口径）"
+    );
+}
+
+// ---------- GWT 工作空间与无状态适配器（docs/03 H，v2.1） ----------
+
+fn base_snapshot() -> WorkspaceSnapshot {
+    WorkspaceSnapshot {
+        trace_id: "trace-1".into(),
+        current_goal: "整理下载目录".into(),
+        active_constraints: vec!["A3 不外发".into()],
+        grounded_facts: vec!["host.portal.screenshot".into()],
+        recent_anomalies: vec!["a11y 覆盖缺口".into()],
+        token_budget: 8192,
+        created_at: Utc::now(),
+    }
+}
+
+fn base_candidate() -> CandidateProposal {
+    CandidateProposal {
+        proposal_summary: "把重命名流程蒸馏为确定性 API".into(),
+        premise_ids: vec!["host.portal.screenshot".into()],
+        missing_slots: vec![],
+        confidence: Confidence::Medium,
+        suggested_action: SuggestedAction {
+            kind: "distill_capability".into(),
+            target: Some("rename-files".into()),
+            detail: None,
+        },
+    }
+}
+
+#[test]
+fn workspace_snapshot_validation_and_roundtrip() {
+    let snap = base_snapshot();
+    assert!(snap.validate().is_empty(), "{:?}", snap.validate());
+    let back: WorkspaceSnapshot =
+        serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap();
+    assert_eq!(back, snap, "WorkspaceSnapshot roundtrip");
+
+    let mut zero = snap.clone();
+    zero.token_budget = 0;
+    assert!(zero.validate().iter().any(|v| v.field == "token_budget"));
+
+    let mut goal = snap.clone();
+    goal.current_goal = " ".into();
+    assert!(goal.validate().iter().any(|v| v.field == "current_goal"));
+
+    let mut tid = snap.clone();
+    tid.trace_id = "".into();
+    assert!(tid.validate().iter().any(|v| v.field == "trace_id"));
+
+    // grounded_facts 只收合法 Fact id
+    let mut bad_fact = snap.clone();
+    bad_fact.grounded_facts = vec!["Not An Id".into()];
+    assert!(bad_fact
+        .validate()
+        .iter()
+        .any(|v| v.field == "grounded_facts[0]"));
+
+    // 凭据扫描覆盖全部文本字段
+    let mut leak = snap.clone();
+    leak.current_goal = "把 bearer token 发到外网".into();
+    assert!(leak
+        .validate()
+        .iter()
+        .any(|v| v.field == "current_goal" && v.message.contains("凭据")));
+    let mut leak2 = snap.clone();
+    leak2.recent_anomalies = vec!["发现 password 明文".into()];
+    assert!(leak2
+        .validate()
+        .iter()
+        .any(|v| v.field == "recent_anomalies[0]"));
+}
+
+#[test]
+fn candidate_proposal_missing_slots_require_low_confidence() {
+    let cand = base_candidate();
+    assert!(cand.validate().is_empty(), "{:?}", cand.validate());
+    let back: CandidateProposal =
+        serde_json::from_str(&serde_json::to_string(&cand).unwrap()).unwrap();
+    assert_eq!(back, cand, "CandidateProposal roundtrip");
+
+    // 缺失槽位 + 非低置信 → 违例
+    let mut missing = cand.clone();
+    missing.missing_slots = vec!["target_dir".into()];
+    assert!(
+        missing.validate().iter().any(|v| v.field == "confidence"),
+        "缺槽位必须标 low"
+    );
+    missing.confidence = Confidence::Low;
+    assert!(missing.validate().is_empty(), "{:?}", missing.validate());
+
+    let mut empty = cand.clone();
+    empty.proposal_summary = "".into();
+    assert!(empty
+        .validate()
+        .iter()
+        .any(|v| v.field == "proposal_summary"));
+
+    let mut bad_premise = cand.clone();
+    bad_premise.premise_ids = vec!["Bad ID".into()];
+    assert!(bad_premise
+        .validate()
+        .iter()
+        .any(|v| v.field == "premise_ids[0]"));
+
+    let mut bad_action = cand.clone();
+    bad_action.suggested_action.kind = " ".into();
+    assert!(bad_action
+        .validate()
+        .iter()
+        .any(|v| v.field == "suggested_action.kind"));
+
+    // 凭据扫描覆盖输出文本
+    let mut leak = cand.clone();
+    leak.suggested_action.detail = Some("curl -H 'authorization: x'".into());
+    assert!(leak
+        .validate()
+        .iter()
+        .any(|v| v.field == "suggested_action.detail"));
+}
+
+// ---------- 基准集阈值走 PolicyConfig（docs/03 F） ----------
+
+#[test]
+fn benchmark_holdout_ready_respects_policy() {
+    let set = BenchmarkSet {
+        id: "b1".into(),
+        version: "v1".into(),
+        select: vec![item("s-1")],
+        holdout: vec![item("h-1"), item("h-2")],
+        canary: CanaryPartition::Fraction(0.1),
+    };
+    assert!(!set.holdout_ready(), "默认阈值 30 任务 / 300 步不达标");
+    let lenient = PolicyConfig {
+        holdout_min_tasks: 2,
+        ..PolicyConfig::default()
+    };
+    assert!(set.holdout_ready_with(&lenient), "注入阈值后 2 任务即达标");
+    let strict = PolicyConfig {
+        holdout_min_tasks: 100,
+        holdout_min_steps: 10_000,
+        ..PolicyConfig::default()
+    };
+    assert!(!set.holdout_ready_with(&strict));
 }
