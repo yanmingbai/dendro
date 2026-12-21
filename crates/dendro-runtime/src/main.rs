@@ -25,9 +25,10 @@ fn main() -> ExitCode {
         Some("probe") => probe_cmd(&args[1..]),
         Some("demo-loop") => demo_cmd(&args[1..]),
         Some("tools-import") => tools_import_cmd(&args[1..]),
+        Some("self-model") => self_model_cmd(&args[1..]),
         _ => {
             eprintln!(
-                "用法:\n  dendro-runtime probe --root <dir> --fact <id> [--allow-cmd <prog>]... [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]\n  dendro-runtime demo-loop [--root <dir>]\n  dendro-runtime tools-import --root <dir> --input <path|->"
+                "用法:\n  dendro-runtime probe --root <dir> --fact <id> [--allow-cmd <prog>]... [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]\n  dendro-runtime demo-loop [--root <dir>]\n  dendro-runtime tools-import --root <dir> --input <path|->\n  dendro-runtime self-model --root <dir> --window <label>"
             );
             ExitCode::from(2)
         }
@@ -226,4 +227,91 @@ fn tools_import_cmd(args: &[String]) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn self_model_cmd(args: &[String]) -> ExitCode {
+    let Some(root) = parse_flag(args, "--root") else {
+        eprintln!("缺少 --root <dir>");
+        return ExitCode::from(2);
+    };
+    let Some(label) = parse_flag(args, "--window") else {
+        eprintln!("缺少 --window <label>（小写字母 / 数字 / - . _）");
+        return ExitCode::from(2);
+    };
+    let root = PathBuf::from(&root);
+
+    let trace = match dendro_store::TraceStore::open(root.join("trace.jsonl")) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("打开 trace 失败: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let report = match dendro_runtime::SelfModelBuilder::new()
+        .derive(&trace, &dendro_runtime::WindowSpec::full_range(&label))
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("派生失败: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let store_path = root.join("self_model").join("models.jsonl");
+    let mut store = match dendro_store::SelfModelStore::open(&store_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("打开 SelfModelStore 失败: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match store.put(&report.model) {
+        Ok(outcome) => println!("落盘: {store_path:?}（{outcome:?}）"),
+        Err(e) => {
+            eprintln!("SelfModel 写入被拒（可复算冲突或校验失败）: {e}");
+            return ExitCode::from(2);
+        }
+    }
+
+    let w = &report.model.source_window;
+    println!(
+        "窗口: {} [{} .. {}] 事件总数 {}（样本充足: {}，阈值 {}）",
+        report.model.id,
+        w.from_ts,
+        w.to_ts,
+        report.total_events,
+        if report.sample_sufficient {
+            "是"
+        } else {
+            "否"
+        },
+        dendro_runtime::MIN_SAMPLES
+    );
+    println!(
+        "fact 闭环: proposed={} probed={} committed={}(noop={}) stale={} pass_ratio={:?}",
+        report.fact_cycle.proposed,
+        report.fact_cycle.probed,
+        report.fact_cycle.committed,
+        report.fact_cycle.committed_noop,
+        report.fact_cycle.stale,
+        report.fact_cycle.pass_ratio
+    );
+    if !report.error_classes.is_empty() {
+        println!("错误分类: {:?}", report.error_classes);
+    }
+    if !report.l4_calls.is_empty() || report.l4_unparsed > 0 {
+        println!(
+            "L4 调用: {:?}（解析失败显式忽略 {} 条）",
+            report.l4_calls, report.l4_unparsed
+        );
+    }
+    println!("标签计数: {:?}", report.tag_counts);
+    println!(
+        "SelfModel: capabilities={} channels={} coverage_gaps={} corruptions={}",
+        report.model.capabilities.len(),
+        report.model.channels.len(),
+        report.model.coverage_gaps.len(),
+        report.model.corruptions.len()
+    );
+    ExitCode::SUCCESS
 }
