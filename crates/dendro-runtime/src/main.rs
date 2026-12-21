@@ -16,6 +16,7 @@ use std::process::ExitCode;
 use dendro_runtime::budget::{BudgetGuard, BudgetLimits};
 use dendro_runtime::cycle::FactCycle;
 use dendro_runtime::probe::{ProbeRunner, ProbeVerdict};
+use dendro_runtime::ReasoningStep;
 
 const DEFAULT_WHITELIST: &[&str] = &["true", "false", "uname", "rustc", "cat", "ls"];
 
@@ -26,9 +27,10 @@ fn main() -> ExitCode {
         Some("demo-loop") => demo_cmd(&args[1..]),
         Some("tools-import") => tools_import_cmd(&args[1..]),
         Some("self-model") => self_model_cmd(&args[1..]),
+        Some("ingest-friction") => ingest_friction_cmd(&args[1..]),
         _ => {
             eprintln!(
-                "用法:\n  dendro-runtime probe --root <dir> --fact <id> [--allow-cmd <prog>]... [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]\n  dendro-runtime demo-loop [--root <dir>]\n  dendro-runtime tools-import --root <dir> --input <path|->\n  dendro-runtime self-model --root <dir> --window <label>"
+                "用法:\n  dendro-runtime probe --root <dir> --fact <id> [--allow-cmd <prog>]... [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]\n  dendro-runtime demo-loop [--root <dir>]\n  dendro-runtime tools-import --root <dir> --input <path|->\n  dendro-runtime self-model --root <dir> --window <label>\n  dendro-runtime ingest-friction --root <dir> --input <path|-> [--limit <n>] [--backend mock|dashscope] [--token-budget <n>] [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]"
             );
             ExitCode::from(2)
         }
@@ -312,6 +314,165 @@ fn self_model_cmd(args: &[String]) -> ExitCode {
         report.model.channels.len(),
         report.model.coverage_gaps.len(),
         report.model.corruptions.len()
+    );
+    ExitCode::SUCCESS
+}
+
+/// mock 后端的保守提案：空前提 + 缺槽位 + low 置信（离线确定性，永远过硬校验）。
+fn conservative_mock_proposal() -> dendro_proto::CandidateProposal {
+    dendro_proto::CandidateProposal {
+        proposal_summary: "记录摩擦并建议人工确认定位确定性兜底路径".into(),
+        premise_ids: vec![],
+        missing_slots: vec!["摩擦上下文与目标工具状态".into()],
+        confidence: dendro_proto::Confidence::Low,
+        suggested_action: dendro_proto::SuggestedAction {
+            kind: "log_friction".into(),
+            target: None,
+            detail: None,
+        },
+    }
+}
+
+fn ingest_friction_cmd(args: &[String]) -> ExitCode {
+    let Some(root) = parse_flag(args, "--root") else {
+        eprintln!("缺少 --root <dir>");
+        return ExitCode::from(2);
+    };
+    let Some(input) = parse_flag(args, "--input") else {
+        eprintln!("缺少 --input <path|->");
+        return ExitCode::from(2);
+    };
+    let raw = if input == "-" {
+        let mut buf = Vec::new();
+        if let Err(e) = std::io::stdin().read_to_end(&mut buf) {
+            eprintln!("读取 stdin 失败: {e}");
+            return ExitCode::from(2);
+        }
+        buf
+    } else {
+        match std::fs::read(&input) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("读取 {input} 失败: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    };
+    let text = String::from_utf8_lossy(&raw);
+    let limit: usize = parse_flag(args, "--limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(usize::MAX);
+    let token_budget: usize = parse_flag(args, "--token-budget")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4096);
+    let backend_name = parse_flag(args, "--backend");
+
+    let mut records = dendro_runtime::parse_friction_lines(&text);
+    records.truncate(limit);
+
+    let root_path = PathBuf::from(&root);
+    let mut ingestor = match dendro_runtime::FrictionIngestor::open(&root_path) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("打开摄入器失败: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    // 可选 L4 后端（受 K1/K3 管控）；缺省只摄入不调模型
+    let limits = BudgetLimits {
+        max_steps: parse_flag(args, "--max-steps").and_then(|v| v.parse().ok()),
+        max_wall_ms: parse_flag(args, "--max-wall-ms").and_then(|v| v.parse().ok()),
+        max_tokens: parse_flag(args, "--max-tokens").and_then(|v| v.parse().ok()),
+        max_calls: parse_flag(args, "--max-calls").and_then(|v| v.parse().ok()),
+    };
+    let mock;
+    let subproc;
+    let backend: Option<&dyn dendro_runtime::ComputeBackend> = match backend_name.as_deref() {
+        None => None,
+        Some("mock") => {
+            mock = dendro_runtime::MockBackend::new("mock", conservative_mock_proposal());
+            Some(&mock)
+        }
+        Some("dashscope") => {
+            let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../scripts/dashscope_backend.py");
+            subproc = dendro_runtime::SubprocessJsonBackend::new(
+                "dashscope",
+                "python3",
+                vec![script.to_string_lossy().into_owned()],
+            )
+            .with_timeout(std::time::Duration::from_secs(90));
+            Some(&subproc)
+        }
+        Some(other) => {
+            eprintln!("未知 --backend {other}（可选 mock / dashscope，或缺省只摄入）");
+            return ExitCode::from(2);
+        }
+    };
+
+    let mut step = match ReasoningStep::open(
+        root_path.join("trace.jsonl"),
+        dendro_runtime::AbortHandle::new(),
+        BudgetGuard::new(limits),
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("打开编排器失败: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let mut stats = dendro_runtime::IngestStats {
+        parsed: records.len(),
+        ..Default::default()
+    };
+    let redacted_count = records.iter().filter(|r| r.redacted).count();
+    for record in &records {
+        let snapshot = match ingestor.record_friction(record, token_budget) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("摄入失败（{}）: {e}", record.trace_id());
+                return ExitCode::from(2);
+            }
+        };
+        stats.ingested += 1;
+        if let Some(backend) = backend {
+            match step.run(&snapshot, backend) {
+                Ok(report) => stats.tally(&report.verdict),
+                Err(e) => {
+                    eprintln!("编排器存储失败: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+    }
+
+    println!(
+        "摩擦摄入: parsed={} ingested={}（脱敏 {} 条）",
+        stats.parsed, stats.ingested, redacted_count
+    );
+    if backend.is_some() {
+        println!(
+            "L4 裁决: accepted={} blocked={:?}（合计 {}）",
+            stats.accepted,
+            stats.blocked,
+            stats.blocked_total()
+        );
+        let b = step.budget();
+        println!(
+            "K3 预算: 已用 steps={} calls={} tokens={} wall_ms={}，余量 {:?}",
+            b.usage().steps,
+            b.usage().calls,
+            b.usage().tokens,
+            b.usage().wall_ms,
+            b.remaining()
+        );
+    }
+    println!(
+        "trace: {}（下一步: dendro-runtime self-model --root {} --window <label>）",
+        ingestor.trace_path().display(),
+        root
     );
     ExitCode::SUCCESS
 }

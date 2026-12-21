@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use dendro_proto::{Actor, EventKind, TraceEvent, Trust, SCHEMA_VERSION, SEMCONV_VERSION};
 use dendro_store::{Result, StoreError, TraceStore};
 
@@ -61,11 +61,28 @@ impl TraceSink {
         Ok(id)
     }
 
+    /// 以事件真实发生时刻落盘（如日志自带时间戳的摩擦事件）。
+    pub fn append_at(
+        &mut self,
+        subject: &str,
+        tag: &str,
+        ts_wall: DateTime<Utc>,
+        kind: EventKind,
+    ) -> Result<String> {
+        let id = self.event_id(subject, tag);
+        self.append_full(&id, ts_wall, kind)?;
+        Ok(id)
+    }
+
     pub fn append_with_id(&mut self, id: &str, kind: EventKind) -> Result<()> {
-        let mono = Utc::now().timestamp_millis().try_into().unwrap_or(u64::MAX);
+        self.append_full(id, Utc::now(), kind)
+    }
+
+    fn append_full(&mut self, id: &str, ts_wall: DateTime<Utc>, kind: EventKind) -> Result<()> {
+        let mono = ts_wall.timestamp_millis().try_into().unwrap_or(u64::MAX);
         let event = TraceEvent {
             event_id: id.to_string(),
-            ts_wall: Utc::now(),
+            ts_wall,
             ts_mono_ms: mono,
             trace_id: Some(self.trace_id.clone()),
             task_id: None,
