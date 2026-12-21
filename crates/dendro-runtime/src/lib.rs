@@ -14,6 +14,7 @@ pub mod cycle;
 pub mod demo;
 pub mod friction;
 pub mod probe;
+pub mod review;
 pub mod self_model;
 pub mod step;
 pub mod tools_import;
@@ -34,6 +35,7 @@ pub use friction::{
     WorkspaceBuilder, DEFAULT_CONSTRAINTS, SUMMARY_MAX_CHARS,
 };
 pub use probe::{ProbeOutcome, ProbeRunner, ProbeVerdict};
+pub use review::{proposal_from_candidate, LedgerOutcome, PendingItem, ProposalLedger, Reviewer};
 pub use self_model::{
     DerivationReport, FactCycleStats, L4CallStats, SelfModelBuilder, WindowSpec, MIN_SAMPLES,
 };

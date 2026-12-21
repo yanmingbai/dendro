@@ -5,6 +5,8 @@
 //!                       [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]
 //! dendro-runtime demo-loop [--root <dir>]
 //! dendro-runtime tools-import --root <dir> --input <path|->
+//! dendro-runtime ingest-friction --root <dir> --input <path|-> ...
+//! dendro-runtime review --root <dir> [--auto-decision approve|reject] [--reviewer <name>]
 //! ```
 //!
 //! probe 的退出码：0 = Passed，1 = Failed，2 = Error / 拦截 / 存储错误。
@@ -28,9 +30,10 @@ fn main() -> ExitCode {
         Some("tools-import") => tools_import_cmd(&args[1..]),
         Some("self-model") => self_model_cmd(&args[1..]),
         Some("ingest-friction") => ingest_friction_cmd(&args[1..]),
+        Some("review") => review_cmd(&args[1..]),
         _ => {
             eprintln!(
-                "用法:\n  dendro-runtime probe --root <dir> --fact <id> [--allow-cmd <prog>]... [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]\n  dendro-runtime demo-loop [--root <dir>]\n  dendro-runtime tools-import --root <dir> --input <path|->\n  dendro-runtime self-model --root <dir> --window <label>\n  dendro-runtime ingest-friction --root <dir> --input <path|-> [--limit <n>] [--backend mock|dashscope] [--token-budget <n>] [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]"
+                "用法:\n  dendro-runtime probe --root <dir> --fact <id> [--allow-cmd <prog>]... [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]\n  dendro-runtime demo-loop [--root <dir>]\n  dendro-runtime tools-import --root <dir> --input <path|->\n  dendro-runtime self-model --root <dir> --window <label>\n  dendro-runtime ingest-friction --root <dir> --input <path|-> [--limit <n>] [--backend mock|dashscope] [--token-budget <n>] [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]\n  dendro-runtime review --root <dir> [--auto-decision approve|reject] [--reviewer <name>]"
             );
             ExitCode::from(2)
         }
@@ -422,6 +425,14 @@ fn ingest_friction_cmd(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // docs/03 H.5：Accepted 候选落 ProposalStore；被拦截输出严禁落库
+    let mut ledger = match dendro_runtime::ProposalLedger::open(&root_path) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("打开提案登记表失败: {e}");
+            return ExitCode::from(2);
+        }
+    };
 
     let mut stats = dendro_runtime::IngestStats {
         parsed: records.len(),
@@ -439,7 +450,31 @@ fn ingest_friction_cmd(args: &[String]) -> ExitCode {
         stats.ingested += 1;
         if let Some(backend) = backend {
             match step.run(&snapshot, backend) {
-                Ok(report) => stats.tally(&report.verdict),
+                Ok(report) => {
+                    stats.tally(&report.verdict);
+                    if let Some(resp) = &report.response {
+                        match ledger.record_accepted(
+                            &resp.proposal,
+                            &snapshot.trace_id,
+                            &report.trace_event_ids,
+                        ) {
+                            Ok(dendro_runtime::LedgerOutcome::Stored(_)) => {
+                                stats.proposals_stored += 1
+                            }
+                            Ok(dendro_runtime::LedgerOutcome::Duplicate(_)) => {
+                                stats.proposals_duplicate += 1
+                            }
+                            Ok(dendro_runtime::LedgerOutcome::CapacityBlocked(msg)) => {
+                                stats.proposals_capacity += 1;
+                                eprintln!("提案落库被拒（队列已满，其余记录继续摄入）: {msg}");
+                            }
+                            Err(e) => {
+                                eprintln!("提案落库存储失败: {e}");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                }
                 Err(e) => {
                     eprintln!("编排器存储失败: {e}");
                     return ExitCode::from(2);
@@ -459,6 +494,10 @@ fn ingest_friction_cmd(args: &[String]) -> ExitCode {
             stats.blocked,
             stats.blocked_total()
         );
+        println!(
+            "提案落库: stored={} duplicate={} capacity_blocked={}（H.5）",
+            stats.proposals_stored, stats.proposals_duplicate, stats.proposals_capacity
+        );
         let b = step.budget();
         println!(
             "K3 预算: 已用 steps={} calls={} tokens={} wall_ms={}，余量 {:?}",
@@ -470,9 +509,145 @@ fn ingest_friction_cmd(args: &[String]) -> ExitCode {
         );
     }
     println!(
-        "trace: {}（下一步: dendro-runtime self-model --root {} --window <label>）",
+        "trace: {}（下一步: dendro-runtime review --root {root} / self-model --root {root} --window <label>）",
         ingestor.trace_path().display(),
-        root
+    );
+    ExitCode::SUCCESS
+}
+
+fn review_cmd(args: &[String]) -> ExitCode {
+    let Some(root) = parse_flag(args, "--root") else {
+        eprintln!("缺少 --root <dir>");
+        return ExitCode::from(2);
+    };
+    let auto = match parse_flag(args, "--auto-decision").as_deref() {
+        None => None,
+        Some("approve") => Some(true),
+        Some("reject") => Some(false),
+        Some(other) => {
+            eprintln!("未知 --auto-decision {other}（仅 approve / reject）");
+            return ExitCode::from(2);
+        }
+    };
+    let reviewer = parse_flag(args, "--reviewer")
+        .unwrap_or_else(|| std::env::var("USER").unwrap_or_else(|_| "human".into()));
+    let root_path = PathBuf::from(&root);
+    let mut state = match dendro_runtime::Reviewer::open(&root_path) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("打开审批器失败: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let items = state.pending();
+    if items.is_empty() {
+        println!(
+            "无待审提案（decisions: {}）",
+            root_path
+                .join("decisions")
+                .join("decisions.jsonl")
+                .display()
+        );
+        return ExitCode::SUCCESS;
+    }
+    println!(
+        "待审提案 {} 条（审批人: {reviewer}，模式: {}）",
+        items.len(),
+        if auto.is_some() {
+            "非交互"
+        } else {
+            "交互"
+        }
+    );
+    let mut approved = 0usize;
+    let mut rejected = 0usize;
+    let mut skipped = 0usize;
+    let stdin = std::io::stdin();
+    for item in &items {
+        println!("\n── {}", item.proposal_id);
+        println!("  状态: {:?}｜摘要: {}", item.status, item.summary);
+        println!(
+            "  premise_ids: {:?}｜missing_slots: {:?}｜confidence: {}",
+            item.premise_ids, item.missing_slots, item.confidence
+        );
+        println!(
+            "  suggested_action: {}{}{}",
+            item.action_kind,
+            item.action_target
+                .as_deref()
+                .map(|t| format!(" → {t}"))
+                .unwrap_or_default(),
+            item.action_detail
+                .as_deref()
+                .map(|d| format!("（{d}）"))
+                .unwrap_or_default()
+        );
+        let (approve, reason): (bool, Option<String>) = match auto {
+            Some(a) => (
+                a,
+                Some("--auto-decision 非交互裁决（docs/03 H.5 冒烟）".into()),
+            ),
+            None => {
+                print!("  裁决? y=批准 n=驳回 s=跳过 q=退出（y/n 后可跟一行内理由）: ");
+                let _ = std::io::stdout().flush();
+                let mut line = String::new();
+                match stdin.read_line(&mut line) {
+                    Ok(0) => {
+                        println!("  (stdin EOF，退出交互)");
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        eprintln!("  读取输入失败: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+                let mut tokens = line.trim().splitn(2, char::is_whitespace);
+                match tokens.next().unwrap_or("") {
+                    "y" | "yes" => (true, tokens.next().map(str::to_string)),
+                    "n" | "no" => (false, tokens.next().map(str::to_string)),
+                    "s" | "skip" => {
+                        println!("  跳过");
+                        skipped += 1;
+                        continue;
+                    }
+                    "q" | "quit" => {
+                        println!("  退出交互");
+                        break;
+                    }
+                    other => {
+                        println!("  未知输入 {other:?}，按跳过处理");
+                        skipped += 1;
+                        continue;
+                    }
+                }
+            }
+        };
+        match state.decide(&item.proposal_id, approve, reason.as_deref(), &reviewer) {
+            Ok(rec) => {
+                if approve {
+                    approved += 1;
+                } else {
+                    rejected += 1;
+                }
+                println!(
+                    "  已裁决: decision_id={} outcome={:?}（trace 留痕 proposal + decision.recorded）",
+                    rec.decision_id, rec.outcome
+                );
+            }
+            Err(e) => {
+                eprintln!("  裁决失败: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    println!("\n审批完成: approved={approved} rejected={rejected} skipped={skipped}");
+    println!(
+        "decisions: {}",
+        root_path
+            .join("decisions")
+            .join("decisions.jsonl")
+            .display()
     );
     ExitCode::SUCCESS
 }

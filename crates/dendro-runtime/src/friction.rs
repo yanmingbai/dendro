@@ -409,6 +409,12 @@ pub struct IngestStats {
     pub accepted: usize,
     /// L4 拦截 / 拒绝分布（error class 升序）。
     pub blocked: Vec<(String, usize)>,
+    /// Accepted 候选落库 `ProposalStore` 的条数（docs/03 H.5）。
+    pub proposals_stored: usize,
+    /// 落库时命中同内容去重的条数。
+    pub proposals_duplicate: usize,
+    /// 落库时被待批队列容量拒绝的条数。
+    pub proposals_capacity: usize,
 }
 
 impl IngestStats {
