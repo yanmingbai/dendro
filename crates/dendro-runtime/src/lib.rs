@@ -9,17 +9,24 @@
 
 pub mod abort;
 pub mod budget;
+pub mod compute;
 pub mod cycle;
 pub mod demo;
 pub mod probe;
+pub mod step;
 pub mod tools_import;
+mod trace_sink;
 
 pub use abort::{AbortHandle, Aborted};
 pub use budget::{
     BudgetDimension, BudgetExceeded, BudgetGuard, BudgetLimits, BudgetRemaining, BudgetSnapshot,
     BudgetUsage,
 };
+pub use compute::{
+    ComputeBackend, ComputeError, ComputeResponse, MockBackend, SubprocessJsonBackend,
+};
 pub use cycle::{placeholder_output_hash, proposed_fact, CycleReport, FactCycle};
 pub use demo::{run_demo, DemoSummary, DEMO_ENV_VAR};
 pub use probe::{ProbeOutcome, ProbeRunner, ProbeVerdict};
+pub use step::{ReasoningStep, StepReport, StepVerdict};
 pub use tools_import::{adapt_entry, import_json, ImportStats, RejectedEntry};

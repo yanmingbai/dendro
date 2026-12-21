@@ -13,18 +13,17 @@ use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use dendro_proto::{
-    Actor, EventKind, Fact, FactChange, FactCommittedData, FactProbeResult, FactProbedData,
-    FactProposedData, FactSource, FactStaleData, FactStatus, Probe, TraceEvent, Trust,
-    SCHEMA_VERSION, SEMCONV_VERSION,
+    EventKind, Fact, FactChange, FactCommittedData, FactProbeResult, FactProbedData,
+    FactProposedData, FactSource, FactStaleData, FactStatus, Probe, Trust,
 };
 use dendro_store::{
     CapabilityPutOutcome, CapabilityStore, FactPutOutcome, FactStore, Result, StoreError,
-    TraceStore,
 };
 
 use crate::abort::AbortHandle;
 use crate::budget::{BudgetGuard, BudgetLimits, BudgetSnapshot, BudgetUsage};
 use crate::probe::{sha256_hex, ProbeOutcome, ProbeRunner, ProbeVerdict};
+use crate::trace_sink::TraceSink;
 
 /// 一次 `run_probe` 的完整结果。
 #[derive(Debug, Clone)]
@@ -46,13 +45,10 @@ pub struct CycleReport {
 pub struct FactCycle {
     facts: FactStore,
     caps: CapabilityStore,
-    trace: TraceStore,
+    sink: TraceSink,
     runner: ProbeRunner,
     abort: AbortHandle,
     budget: BudgetGuard,
-    host: String,
-    trace_id: String,
-    seq: u64,
 }
 
 impl FactCycle {
@@ -75,22 +71,13 @@ impl FactCycle {
         budget: BudgetGuard,
     ) -> Result<Self> {
         let root = root.as_ref();
-        let host = detect_host();
-        let trace_id = format!(
-            "fact-cycle-{}-{}",
-            std::process::id(),
-            Utc::now().timestamp_millis()
-        );
         Ok(Self {
             facts: FactStore::open(root.join("facts"))?,
             caps: CapabilityStore::open(root.join("caps"))?,
-            trace: TraceStore::open(root.join("trace.jsonl"))?,
+            sink: TraceSink::open(root.join("trace.jsonl"), "fact-cycle")?,
             runner,
             abort,
             budget,
-            host,
-            trace_id,
-            seq: 0,
         })
     }
 
@@ -102,12 +89,12 @@ impl FactCycle {
         &self.caps
     }
 
-    pub fn trace(&self) -> &TraceStore {
-        &self.trace
+    pub fn trace(&self) -> &dendro_store::TraceStore {
+        self.sink.trace()
     }
 
     pub fn trace_path(&self) -> &Path {
-        self.trace.path()
+        self.sink.path()
     }
 
     pub fn abort(&self) -> &AbortHandle {
@@ -244,7 +231,7 @@ impl FactCycle {
                             version: fact.version.clone(),
                             change,
                             last_verified: now,
-                            source_trace: Some(self.trace_id.clone()),
+                            source_trace: Some(self.sink.trace_id().to_string()),
                         }),
                     )?;
                     trace_event_ids.push(id);
@@ -263,7 +250,7 @@ impl FactCycle {
                         version: fact.version.clone(),
                         change: FactChange::Noop,
                         last_verified: now,
-                        source_trace: Some(self.trace_id.clone()),
+                        source_trace: Some(self.sink.trace_id().to_string()),
                     }),
                 )?;
                 trace_event_ids.push(id);
@@ -336,57 +323,20 @@ impl FactCycle {
     }
 
     fn event_id(&mut self, fact_id: &str, tag: &str) -> String {
-        self.seq += 1;
-        format!(
-            "ev-{fact_id}-{tag}-{}-{}",
-            Utc::now().timestamp_millis(),
-            self.seq
-        )
+        self.sink.event_id(fact_id, tag)
     }
 
     fn append(&mut self, fact_id: String, tag: &str, kind: EventKind) -> Result<String> {
-        let id = self.event_id(&fact_id, tag);
-        self.append_with_id(&id, &fact_id, kind)?;
-        Ok(id)
+        self.sink.append(&fact_id, tag, kind)
     }
 
     fn append_with_id(&mut self, id: &str, _fact_id: &str, kind: EventKind) -> Result<()> {
-        let mono = Utc::now().timestamp_millis().try_into().unwrap_or(u64::MAX);
-        let event = TraceEvent {
-            event_id: id.to_string(),
-            ts_wall: Utc::now(),
-            ts_mono_ms: mono,
-            trace_id: Some(self.trace_id.clone()),
-            task_id: None,
-            session_id: None,
-            actor: Actor::Daemon,
-            host: self.host.clone(),
-            schema_version: SCHEMA_VERSION.into(),
-            semconv_version: SEMCONV_VERSION.into(),
-            trust: Trust::Trusted,
-            kind,
-        };
-        match self.trace.append(&event)? {
-            dendro_store::AppendOutcome::Appended => Ok(()),
-            dendro_store::AppendOutcome::Duplicate => {
-                Err(StoreError::Conflict(format!("trace 事件 id 冲突: {id}")))
-            }
-        }
+        self.sink.append_with_id(id, kind)
     }
 }
 
 fn probe_ref(probe: &Probe) -> String {
     format!("{}#{}", probe.kind, &sha256_hex(&probe.spec)[..12])
-}
-
-fn detect_host() -> String {
-    if let Ok(name) = std::fs::read_to_string("/etc/hostname") {
-        let trimmed = name.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into())
 }
 
 /// 生成占位 `evidence.output_hash`：首次探针输出前用 spec 哈希满足 64 位十六进制契约；

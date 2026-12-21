@@ -1,0 +1,97 @@
+//! 公共 trace 写入器（K2 审计纪律）：事件 id 生成 / 去重冲突上报 / 公共字段填充。
+//!
+//! `FactCycle` 与 `ReasoningStep` 共用；只复用现有 28 种事件标签，不新造标签。
+
+use std::path::{Path, PathBuf};
+
+use chrono::Utc;
+use dendro_proto::{Actor, EventKind, TraceEvent, Trust, SCHEMA_VERSION, SEMCONV_VERSION};
+use dendro_store::{Result, StoreError, TraceStore};
+
+pub(crate) struct TraceSink {
+    trace: TraceStore,
+    host: String,
+    trace_id: String,
+    seq: u64,
+}
+
+impl TraceSink {
+    pub fn open(path: impl Into<PathBuf>, id_prefix: &str) -> Result<Self> {
+        Ok(Self {
+            trace: TraceStore::open(path)?,
+            host: detect_host(),
+            trace_id: format!(
+                "{id_prefix}-{}-{}",
+                std::process::id(),
+                Utc::now().timestamp_millis()
+            ),
+            seq: 0,
+        })
+    }
+
+    pub fn trace(&self) -> &TraceStore {
+        &self.trace
+    }
+
+    pub fn path(&self) -> &Path {
+        self.trace.path()
+    }
+
+    pub fn trace_id(&self) -> &str {
+        &self.trace_id
+    }
+
+    pub fn event_id(&mut self, subject: &str, tag: &str) -> String {
+        self.seq += 1;
+        let subject = if subject.trim().is_empty() {
+            "anon"
+        } else {
+            subject.trim()
+        };
+        format!(
+            "ev-{subject}-{tag}-{}-{}",
+            Utc::now().timestamp_millis(),
+            self.seq
+        )
+    }
+
+    pub fn append(&mut self, subject: &str, tag: &str, kind: EventKind) -> Result<String> {
+        let id = self.event_id(subject, tag);
+        self.append_with_id(&id, kind)?;
+        Ok(id)
+    }
+
+    pub fn append_with_id(&mut self, id: &str, kind: EventKind) -> Result<()> {
+        let mono = Utc::now().timestamp_millis().try_into().unwrap_or(u64::MAX);
+        let event = TraceEvent {
+            event_id: id.to_string(),
+            ts_wall: Utc::now(),
+            ts_mono_ms: mono,
+            trace_id: Some(self.trace_id.clone()),
+            task_id: None,
+            session_id: None,
+            actor: Actor::Daemon,
+            host: self.host.clone(),
+            schema_version: SCHEMA_VERSION.into(),
+            semconv_version: SEMCONV_VERSION.into(),
+            trust: Trust::Trusted,
+            kind,
+        };
+        match self.trace.append(&event)? {
+            dendro_store::AppendOutcome::Appended => Ok(()),
+            dendro_store::AppendOutcome::Duplicate => {
+                Err(StoreError::Conflict(format!("trace 事件 id 冲突: {id}")))
+            }
+        }
+    }
+}
+
+pub(crate) fn detect_host() -> String {
+    if let Ok(name) = std::fs::read_to_string("/etc/hostname") {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into())
+}
