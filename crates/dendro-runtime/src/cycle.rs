@@ -22,7 +22,9 @@ use dendro_store::{
     TraceStore,
 };
 
-use crate::probe::{sha256_hex, ProbeOutcome, ProbeRunner};
+use crate::abort::AbortHandle;
+use crate::budget::{BudgetGuard, BudgetLimits, BudgetSnapshot, BudgetUsage};
+use crate::probe::{sha256_hex, ProbeOutcome, ProbeRunner, ProbeVerdict};
 
 /// 一次 `run_probe` 的完整结果。
 #[derive(Debug, Clone)]
@@ -35,8 +37,10 @@ pub struct CycleReport {
     pub suspects: Vec<String>,
     /// 本次写入 trace 的事件 id（按写入顺序）。
     pub trace_event_ids: Vec<String>,
-    /// 未做状态迁移时的原因说明（如 untrusted 拦截）。
+    /// 未做状态迁移时的原因说明（untrusted 拦截 / 探针 Error 不确定 / 预算耗尽提示等）。
     pub note: Option<String>,
+    /// 本次执行后的 K3 预算快照。
+    pub budget: BudgetSnapshot,
 }
 
 pub struct FactCycle {
@@ -44,6 +48,8 @@ pub struct FactCycle {
     caps: CapabilityStore,
     trace: TraceStore,
     runner: ProbeRunner,
+    abort: AbortHandle,
+    budget: BudgetGuard,
     host: String,
     trace_id: String,
     seq: u64,
@@ -51,7 +57,23 @@ pub struct FactCycle {
 
 impl FactCycle {
     /// 目录布局：`<root>/facts`、`<root>/caps`、`<root>/trace.jsonl`。
+    /// 默认守卫：全新中止句柄 + 不限预算。
     pub fn open(root: impl AsRef<Path>, runner: ProbeRunner) -> Result<Self> {
+        Self::open_with_guards(
+            root,
+            runner,
+            AbortHandle::new(),
+            BudgetGuard::new(BudgetLimits::default()),
+        )
+    }
+
+    /// 注入 K1 中止句柄与 K3 预算守卫（docs/03 I）。
+    pub fn open_with_guards(
+        root: impl AsRef<Path>,
+        runner: ProbeRunner,
+        abort: AbortHandle,
+        budget: BudgetGuard,
+    ) -> Result<Self> {
         let root = root.as_ref();
         let host = detect_host();
         let trace_id = format!(
@@ -64,6 +86,8 @@ impl FactCycle {
             caps: CapabilityStore::open(root.join("caps"))?,
             trace: TraceStore::open(root.join("trace.jsonl"))?,
             runner,
+            abort,
+            budget,
             host,
             trace_id,
             seq: 0,
@@ -84,6 +108,14 @@ impl FactCycle {
 
     pub fn trace_path(&self) -> &Path {
         self.trace.path()
+    }
+
+    pub fn abort(&self) -> &AbortHandle {
+        &self.abort
+    }
+
+    pub fn budget(&self) -> &BudgetGuard {
+        &self.budget
     }
 
     /// 新事实以 `proposed` 入库（propose–probe–commit 第一步），并写 `fact.proposed`。
@@ -116,10 +148,59 @@ impl FactCycle {
     }
 
     /// 执行一条事实的探针并完成状态联动；每次都写 `fact.probed`，迁移再写 committed / stale。
+    ///
+    /// K1 / K3 前置拦截：已中止或预算耗尽 → 写 `error` 事件（class=`aborted` /
+    /// `budget.exceeded`）并返回 `StoreError::Conflict`，**不执行探针**。
+    /// 探针 `Error`（超时 / 中止 / 白名单拒绝）是**不确定**结果：不迁移状态、
+    /// 不得当作 mismatch 触发 stale（docs/03 E.1「不一致 → stale」仅指探针成功执行但不匹配）。
     pub fn run_probe(&mut self, fact_id: &str) -> Result<CycleReport> {
+        // K1：执行前拦截
+        if let Err(aborted) = self.abort.check() {
+            let id = self.append(
+                fact_id.to_string(),
+                "error",
+                EventKind::Error(AbortHandle::aborted_error_data(&aborted.reason)),
+            )?;
+            return Err(StoreError::Conflict(format!(
+                "{aborted}（探针未执行，trace {id}）"
+            )));
+        }
+        // K3：零成本预检
+        if let Err(ex) = self.budget.precheck() {
+            let id = self.append(
+                fact_id.to_string(),
+                "error",
+                EventKind::Error(BudgetGuard::exceeded_error_data(&ex)),
+            )?;
+            return Err(StoreError::Conflict(format!(
+                "{ex}（探针未执行，trace {id}）"
+            )));
+        }
+
         let fact = self.facts.current(fact_id)?;
+
+        // K3：记账（全有或全无）：每次探针 1 步；子进程探针另计 1 次外部调用
+        let is_cmd = matches!(
+            fact.probe.kind.as_str(),
+            "cmd_exit_zero" | "cmd_stdout_contains"
+        );
+        if let Err(ex) = self.budget.consume(BudgetUsage {
+            steps: 1,
+            calls: u64::from(is_cmd),
+            ..BudgetUsage::default()
+        }) {
+            let id = self.append(
+                fact_id.to_string(),
+                "error",
+                EventKind::Error(BudgetGuard::exceeded_error_data(&ex)),
+            )?;
+            return Err(StoreError::Conflict(format!(
+                "{ex}（探针未执行，trace {id}）"
+            )));
+        }
+
         let before = fact.status;
-        let outcome = self.runner.run(&fact.probe);
+        let outcome = self.runner.run_with_abort(&fact.probe, &self.abort);
         let now = Utc::now();
         let mut trace_event_ids = Vec::new();
         let mut suspects = Vec::new();
@@ -143,8 +224,8 @@ impl FactCycle {
         )?;
         trace_event_ids.push(probed_id);
 
-        match (outcome.passed(), before) {
-            (true, FactStatus::Proposed | FactStatus::Stale) => {
+        match (&outcome.verdict, before) {
+            (ProbeVerdict::Passed, FactStatus::Proposed | FactStatus::Stale) => {
                 if fact.trust == Trust::Untrusted {
                     note = Some(
                         "untrusted 来源：探针通过也不得自动 verify，须 confirm_by_human 转写（宪法 A11）".into(),
@@ -169,7 +250,7 @@ impl FactCycle {
                     trace_event_ids.push(id);
                 }
             }
-            (true, FactStatus::Verified) => {
+            (ProbeVerdict::Passed, FactStatus::Verified) => {
                 // NOOP 保鲜：探针通过且断言未变，只刷 last_verified（docs/03 E.1）
                 let mut refreshed = fact.clone();
                 refreshed.last_verified = Some(now);
@@ -187,10 +268,10 @@ impl FactCycle {
                 )?;
                 trace_event_ids.push(id);
             }
-            (true, FactStatus::Retired) => {
+            (ProbeVerdict::Passed, FactStatus::Retired) => {
                 note = Some("事实已 retired（终态），探针通过也不迁移".into());
             }
-            (false, FactStatus::Verified) => {
+            (ProbeVerdict::Failed { .. }, FactStatus::Verified) => {
                 let reason = format!("探针不一致: {}", outcome.detail().unwrap_or("探针未通过"));
                 self.facts.mark_stale(fact_id, &reason, "probe-runner")?;
                 suspects = self.caps.mark_suspect_by_fact(fact_id, &reason)?;
@@ -211,9 +292,34 @@ impl FactCycle {
                 )?;
                 trace_event_ids.push(id);
             }
-            (false, _) => {
-                note = Some("探针未通过且事实本就未 verified：保持原状态，仅留痕".into());
+            (ProbeVerdict::Failed { .. }, _) => {
+                note = Some("探针不一致且事实本就未 verified：保持原状态，仅留痕".into());
             }
+            // Error = 不确定结果：不迁移、不联动 suspect（docs/03 I.2）
+            (ProbeVerdict::Error { .. }, _) => {
+                let detail = outcome.detail().unwrap_or("探针执行异常");
+                note = Some(if self.abort.is_aborted() {
+                    format!("K1 中止：探针终止，状态不迁移（{detail}）")
+                } else {
+                    format!("探针 Error 属不确定结果：状态不迁移（{detail}）")
+                });
+            }
+        }
+
+        // K3：墙钟折叠 + 耗尽提示（时间不可拒绝，只能记录后拦截下一次）
+        self.budget.sync_wall();
+        if let Some(ex) = self.budget.exhausted_dimension() {
+            let id = self.append(
+                fact_id.to_string(),
+                "error",
+                EventKind::Error(BudgetGuard::exceeded_error_data(&ex)),
+            )?;
+            trace_event_ids.push(id);
+            let msg = format!("K3 预算已耗尽（{ex}），后续执行将被拦截");
+            note = Some(match note {
+                Some(prev) => format!("{prev}；{msg}"),
+                None => msg,
+            });
         }
 
         let after = self.facts.current(fact_id)?.status;
@@ -225,6 +331,7 @@ impl FactCycle {
             suspects,
             trace_event_ids,
             note,
+            budget: self.budget.snapshot(),
         })
     }
 
@@ -243,7 +350,7 @@ impl FactCycle {
         Ok(id)
     }
 
-    fn append_with_id(&mut self, id: &str, fact_id: &str, kind: EventKind) -> Result<()> {
+    fn append_with_id(&mut self, id: &str, _fact_id: &str, kind: EventKind) -> Result<()> {
         let mono = Utc::now().timestamp_millis().try_into().unwrap_or(u64::MAX);
         let event = TraceEvent {
             event_id: id.to_string(),
@@ -259,7 +366,6 @@ impl FactCycle {
             trust: Trust::Trusted,
             kind,
         };
-        let _ = fact_id;
         match self.trace.append(&event)? {
             dendro_store::AppendOutcome::Appended => Ok(()),
             dendro_store::AppendOutcome::Duplicate => {

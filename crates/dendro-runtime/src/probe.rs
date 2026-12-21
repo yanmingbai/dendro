@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 use dendro_proto::Probe;
 use sha2::{Digest, Sha256};
 
+use crate::abort::AbortHandle;
+
 /// 观察摘要的截断长度（trace 只存哈希，摘要仅用于人类可读输出）。
 const SUMMARY_MAX_CHARS: usize = 80;
 
@@ -74,14 +76,30 @@ impl ProbeRunner {
         &self.whitelist
     }
 
-    /// 执行探针；任何异常都以 `ProbeVerdict::Error` 返回。
+    /// 执行探针（兼容入口，等价于挂一个永不触发的中止句柄）。
     pub fn run(&self, probe: &Probe) -> ProbeOutcome {
+        self.run_with_abort(probe, &AbortHandle::new())
+    }
+
+    /// 执行探针；任何异常都以 `ProbeVerdict::Error` 返回。
+    /// K1：执行前已中止 → 显式 Error；子进程等待中被中止 → 立即 kill 并 Error（docs/03 I.2）。
+    pub fn run_with_abort(&self, probe: &Probe, abort: &AbortHandle) -> ProbeOutcome {
         let t0 = Instant::now();
+        if let Err(aborted) = abort.check() {
+            return ProbeOutcome {
+                verdict: ProbeVerdict::Error {
+                    message: format!("探针未执行，{aborted}"),
+                },
+                duration_ms: t0.elapsed().as_millis() as u64,
+                observed_sha256: sha256_hex(""),
+                observed_summary: String::new(),
+            };
+        }
         let (verdict, observed) = match probe.kind.as_str() {
             "file_exists" => self.file_exists(&probe.spec),
             "file_contains" => self.file_contains(&probe.spec, probe.parse.as_deref()),
-            "cmd_exit_zero" => self.cmd(probe, false),
-            "cmd_stdout_contains" => self.cmd(probe, true),
+            "cmd_exit_zero" => self.cmd(probe, false, abort),
+            "cmd_stdout_contains" => self.cmd(probe, true, abort),
             "env_equals" => self.env_equals(&probe.spec, probe.parse.as_deref()),
             other => (
                 ProbeVerdict::Error {
@@ -180,7 +198,12 @@ impl ProbeRunner {
         }
     }
 
-    fn cmd(&self, probe: &Probe, check_stdout: bool) -> (ProbeVerdict, String) {
+    fn cmd(
+        &self,
+        probe: &Probe,
+        check_stdout: bool,
+        abort: &AbortHandle,
+    ) -> (ProbeVerdict, String) {
         let mut parts = probe.spec.split_whitespace();
         let Some(program) = parts.next() else {
             return missing_spec();
@@ -203,7 +226,14 @@ impl ProbeRunner {
             std::process::id(),
             Instant::now()
         ));
-        let result = self.cmd_inner(program, parts.collect(), &out_path, probe, check_stdout);
+        let result = self.cmd_inner(
+            program,
+            parts.collect(),
+            &out_path,
+            probe,
+            check_stdout,
+            abort,
+        );
         let _ = std::fs::remove_file(&out_path);
         result
     }
@@ -215,6 +245,7 @@ impl ProbeRunner {
         out_path: &Path,
         probe: &Probe,
         check_stdout: bool,
+        abort: &AbortHandle,
     ) -> (ProbeVerdict, String) {
         let out_file = match File::create(out_path) {
             Ok(f) => f,
@@ -265,6 +296,15 @@ impl ProbeRunner {
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(status),
                 Ok(None) => {
+                    // K1：轮询中检测中止信号，立即 kill + wait（无僵尸残留）
+                    if let Err(aborted) = abort.check() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err(format!(
+                            "探针被中止，子进程已终止（{aborted}）: {}",
+                            probe.spec
+                        ));
+                    }
                     if Instant::now() >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();

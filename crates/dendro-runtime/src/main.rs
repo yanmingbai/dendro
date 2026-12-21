@@ -2,15 +2,18 @@
 //!
 //! ```text
 //! dendro-runtime probe --root <dir> --fact <id> [--allow-cmd <prog>]...
+//!                       [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]
 //! dendro-runtime demo-loop [--root <dir>]
+//! dendro-runtime tools-import --root <dir> --input <path|->
 //! ```
 //!
-//! probe 的退出码：0 = Passed，1 = Failed，2 = Error / 存储错误。
+//! probe 的退出码：0 = Passed，1 = Failed，2 = Error / 拦截 / 存储错误。
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use dendro_runtime::budget::{BudgetGuard, BudgetLimits};
 use dendro_runtime::cycle::FactCycle;
 use dendro_runtime::probe::{ProbeRunner, ProbeVerdict};
 
@@ -21,9 +24,10 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("probe") => probe_cmd(&args[1..]),
         Some("demo-loop") => demo_cmd(&args[1..]),
+        Some("tools-import") => tools_import_cmd(&args[1..]),
         _ => {
             eprintln!(
-                "用法:\n  dendro-runtime probe --root <dir> --fact <id> [--allow-cmd <prog>]...\n  dendro-runtime demo-loop [--root <dir>]"
+                "用法:\n  dendro-runtime probe --root <dir> --fact <id> [--allow-cmd <prog>]... [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]\n  dendro-runtime demo-loop [--root <dir>]\n  dendro-runtime tools-import --root <dir> --input <path|->"
             );
             ExitCode::from(2)
         }
@@ -63,7 +67,18 @@ fn probe_cmd(args: &[String]) -> ExitCode {
     };
 
     let runner = ProbeRunner::new(whitelist.clone());
-    let mut cycle = match FactCycle::open(&root, runner) {
+    let limits = BudgetLimits {
+        max_steps: parse_flag(args, "--max-steps").and_then(|v| v.parse().ok()),
+        max_wall_ms: parse_flag(args, "--max-wall-ms").and_then(|v| v.parse().ok()),
+        max_tokens: parse_flag(args, "--max-tokens").and_then(|v| v.parse().ok()),
+        max_calls: parse_flag(args, "--max-calls").and_then(|v| v.parse().ok()),
+    };
+    let mut cycle = match FactCycle::open_with_guards(
+        &root,
+        runner,
+        dendro_runtime::AbortHandle::new(),
+        BudgetGuard::new(limits),
+    ) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("打开 store 失败: {e}");
@@ -74,7 +89,7 @@ fn probe_cmd(args: &[String]) -> ExitCode {
     let report = match cycle.run_probe(&fact_id) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("探针闭环失败: {e}");
+            eprintln!("探针闭环被拦截或失败: {e}");
             return ExitCode::from(2);
         }
     };
@@ -85,6 +100,14 @@ fn probe_cmd(args: &[String]) -> ExitCode {
         report.outcome.duration_ms, report.outcome.observed_summary, report.outcome.observed_sha256
     );
     println!("状态迁移: {:?} -> {:?}", report.before, report.after);
+    println!(
+        "K3 预算: 已用 steps={} calls={} wall_ms={} tokens={}，余量 {:?}",
+        report.budget.usage.steps,
+        report.budget.usage.calls,
+        report.budget.usage.wall_ms,
+        report.budget.usage.tokens,
+        report.budget.remaining
+    );
     if !report.suspects.is_empty() {
         println!("联动 suspect 能力: {:?}", report.suspects);
     }
@@ -135,6 +158,71 @@ fn demo_cmd(args: &[String]) -> ExitCode {
         }
         Err(e) => {
             eprintln!("demo 失败: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn tools_import_cmd(args: &[String]) -> ExitCode {
+    let Some(root) = parse_flag(args, "--root") else {
+        eprintln!("缺少 --root <dir>");
+        return ExitCode::from(2);
+    };
+    let Some(input) = parse_flag(args, "--input") else {
+        eprintln!("缺少 --input <path|->");
+        return ExitCode::from(2);
+    };
+    let raw = if input == "-" {
+        let mut buf = Vec::new();
+        if let Err(e) = std::io::stdin().read_to_end(&mut buf) {
+            eprintln!("读取 stdin 失败: {e}");
+            return ExitCode::from(2);
+        }
+        buf
+    } else {
+        match std::fs::read(&input) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("读取 {input} 失败: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    };
+
+    let registry_path = PathBuf::from(&root).join("tools.json");
+    let mut registry = match dendro_store::ToolRegistry::open(&registry_path) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("打开工具登记表失败: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match dendro_runtime::import_json(&mut registry, &raw) {
+        Ok(stats) => {
+            println!(
+                "导入统计: added={} updated={} duplicate={} rejected={}",
+                stats.added,
+                stats.updated,
+                stats.duplicate,
+                stats.rejected.len()
+            );
+            for r in &stats.rejected {
+                println!(
+                    "  rejected[{}] {}: {}",
+                    r.index,
+                    r.id.as_deref().unwrap_or("<无 id>"),
+                    r.reason
+                );
+            }
+            println!(
+                "登记表: {}（共 {} 条）",
+                registry_path.display(),
+                registry.len()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("导入失败: {e}");
             ExitCode::from(2)
         }
     }
