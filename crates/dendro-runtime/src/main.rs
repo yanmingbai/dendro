@@ -5,6 +5,7 @@
 //!                       [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]
 //! dendro-runtime run --input "<task>" [--root <dir>] [--max-input-tokens <n>] [--top-k <k>]
 //!                    [--dry-run] [--live] [--max-tokens <n>] [--max-calls <n>] [--envelope]
+//! dendro-runtime ingest-qoder --root <dir> --input <path/to/session.jsonl> [--dry-run]
 //! dendro-runtime demo-loop [--root <dir>]
 //! dendro-runtime tools-import --root <dir> --input <path|->
 //! dendro-runtime ingest-friction --root <dir> --input <path|-> ...
@@ -29,6 +30,7 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("probe") => probe_cmd(&args[1..]),
         Some("run") => run_cmd(&args[1..]),
+        Some("ingest-qoder") => ingest_qoder_cmd(&args[1..]),
         Some("demo-loop") => demo_cmd(&args[1..]),
         Some("tools-import") => tools_import_cmd(&args[1..]),
         Some("self-model") => self_model_cmd(&args[1..]),
@@ -36,7 +38,7 @@ fn main() -> ExitCode {
         Some("review") => review_cmd(&args[1..]),
         _ => {
             eprintln!(
-                "用法:\n  dendro-runtime probe --root <dir> --fact <id> [--allow-cmd <prog>]... [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]\n  dendro-runtime run --input \"<task>\" [--root <dir>] [--max-input-tokens <n>] [--top-k <k>] [--dry-run] [--live] [--max-tokens <n>] [--max-calls <n>] [--envelope]\n  dendro-runtime demo-loop [--root <dir>]\n  dendro-runtime tools-import --root <dir> --input <path|->\n  dendro-runtime self-model --root <dir> --window <label>\n  dendro-runtime ingest-friction --root <dir> --input <path|-> [--limit <n>] [--backend mock|dashscope] [--token-budget <n>] [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]\n  dendro-runtime review --root <dir> [--auto-decision approve|reject] [--reviewer <name>]"
+                "用法:\n  dendro-runtime probe --root <dir> --fact <id> [--allow-cmd <prog>]... [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]\n  dendro-runtime run --input \"<task>\" [--root <dir>] [--max-input-tokens <n>] [--top-k <k>] [--dry-run] [--live] [--max-tokens <n>] [--max-calls <n>] [--envelope]\n  dendro-runtime ingest-qoder --root <dir> --input <path/to/session.jsonl> [--dry-run]\n  dendro-runtime demo-loop [--root <dir>]\n  dendro-runtime tools-import --root <dir> --input <path|->\n  dendro-runtime self-model --root <dir> --window <label>\n  dendro-runtime ingest-friction --root <dir> --input <path|-> [--limit <n>] [--backend mock|dashscope] [--token-budget <n>] [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]\n  dendro-runtime review --root <dir> [--auto-decision approve|reject] [--reviewer <name>]"
             );
             ExitCode::from(2)
         }
@@ -284,6 +286,83 @@ fn run_cmd(args: &[String]) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn ingest_qoder_cmd(args: &[String]) -> ExitCode {
+    let Some(root) = parse_flag(args, "--root") else {
+        eprintln!("缺少 --root <dir>");
+        return ExitCode::from(2);
+    };
+    let Some(input) = parse_flag(args, "--input") else {
+        eprintln!("缺少 --input <path/to/session.jsonl>");
+        return ExitCode::from(2);
+    };
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let root_path = PathBuf::from(&root);
+    if let Err(e) = std::fs::create_dir_all(&root_path) {
+        eprintln!("创建审计根目录失败: {e}");
+        return ExitCode::from(2);
+    }
+    let mut ingestor = match dendro_runtime::QoderIngestor::open(&root_path) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("打开审计器失败: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let stats = match ingestor.ingest_file(std::path::Path::new(&input), dry_run) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("摄入失败: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    println!(
+        "== Qoder 会话审计简报{} ==",
+        if dry_run {
+            "（dry-run，零写入）"
+        } else {
+            ""
+        }
+    );
+    println!("源文件: {input}（只读）");
+    println!(
+        "解析总行数: {}｜工具闭环 ok={} error={} blocked={}｜畸形={}｜无关行={}｜悬空 tool_use={}",
+        stats.lines_total,
+        stats.tool_ok,
+        stats.tool_error,
+        stats.tool_blocked,
+        stats.malformed,
+        stats.ignored,
+        stats.pending_unmatched
+    );
+    if stats.friction_by_type.is_empty() {
+        println!("摩擦事件: 无");
+    } else {
+        println!("摩擦事件（friction.detected，按类型汇总）:");
+        for (t, n) in &stats.friction_by_type {
+            println!("  {t}: {n}");
+        }
+    }
+    match stats.token_unknown_ratio() {
+        Some(r) => println!(
+            "usage 盲区: token_source=unknown 占比 {:.1}%（{} / {} 条 usage；credits 累计 {:.2} 仅审计参考）",
+            r * 100.0,
+            stats.usage.token_source_unknown,
+            stats.usage.records,
+            stats.usage.credits_total
+        ),
+        None => println!("usage 盲区: 源文件无 usage 记录（token_source 全部按 unknown 处理）"),
+    }
+    println!(
+        "护栏落盘产物: {} 个（<root>/artifacts）",
+        stats.artifacts_spilled
+    );
+    if !dry_run {
+        println!("trace: {}", ingestor.trace_path().display());
+    }
+    ExitCode::SUCCESS
 }
 
 fn demo_cmd(args: &[String]) -> ExitCode {

@@ -20,9 +20,12 @@ pub mod envelope;
 pub mod finder;
 pub mod friction;
 pub mod probe;
+pub mod qoder_adapter;
 pub mod review;
 pub mod run;
 pub mod self_model;
+pub mod session;
+pub mod slicer;
 pub mod step;
 pub mod tiering;
 pub mod tools_import;
@@ -63,6 +66,9 @@ pub use friction::{
     WorkspaceBuilder, DEFAULT_CONSTRAINTS, SUMMARY_MAX_CHARS,
 };
 pub use probe::{ProbeOutcome, ProbeRunner, ProbeVerdict};
+pub use qoder_adapter::{
+    translate_line, LineTranslation, PendingToolUse, QoderIngestStats, QoderIngestor, UsageState,
+};
 pub use review::{proposal_from_candidate, LedgerOutcome, PendingItem, ProposalLedger, Reviewer};
 pub use run::{
     run_once, run_once_cli, run_once_envelope, RunError, RunOptions, RunOutcome,
@@ -72,6 +78,8 @@ pub use self_model::{
     DerivationReport, FactCycleStats, L4CallStats, SelfModelBuilder, ToolUsageStats, WindowSpec,
     MIN_SAMPLES,
 };
+pub use session::{RolloverOutcome, RolloverPolicy, SessionCheckpoint, SessionState};
+pub use slicer::{slice_input, SliceKind, SliceResult, SlicerConfig};
 pub use step::{ReasoningStep, StepReport, StepVerdict};
 pub use tiering::{
     compute_tier_transitions, record_transitions, CapabilityHeat, CapabilityTier, TierPolicy,

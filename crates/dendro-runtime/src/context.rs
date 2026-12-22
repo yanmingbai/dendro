@@ -39,12 +39,13 @@ pub struct ContextBudget {
 }
 
 /// 单轮会话摘要（严禁塞入原始长日志或已拦截的幻觉输出——准入侧由调用方保证，
-/// 编译侧只按摘要文本计费）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 编译侧只按摘要文本计费）。H.10：随 `SessionState` 持久化，补 serde。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SessionTurnSummary {
     pub turn_id: String,
     pub intent_short: String,
     pub outcome: String,
+    #[serde(default)]
     pub digest_sha256: Option<String>,
 }
 
@@ -150,12 +151,14 @@ pub enum CompileError {
     P0ExceedsBudget { required: usize, limit: usize },
 }
 
-/// 本轮视野白名单（H.7 → H.3 幻觉闸门 / H.6.1 执行闸门的接线载体）：
-/// 只有编译时真实入选的事实与工具属于「本轮视野」，越界引用一律 fail-closed。
+/// 本轮视野白名单（H.7 → H.3 幻觉闸门 / H.6.1 执行闸门的接线载体；H.10 增补 artifacts 维度）：
+/// 只有编译时真实入选的事实与工具、以及会话内注册的产物属于「本轮视野」，越界引用一律 fail-closed。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ContextAllowlist {
     facts: BTreeSet<String>,
     tools: BTreeSet<String>,
+    /// H.10：会话内注册的冷产物 id（由 `SessionState::allowed_artifact_ids` 经 `with_artifacts` 注入）。
+    pub artifacts: BTreeSet<String>,
 }
 
 impl ContextAllowlist {
@@ -167,6 +170,10 @@ impl ContextAllowlist {
         self.tools.contains(tool_id)
     }
 
+    pub fn contains_artifact(&self, artifact_id: &str) -> bool {
+        self.artifacts.contains(artifact_id)
+    }
+
     pub fn facts(&self) -> &BTreeSet<String> {
         &self.facts
     }
@@ -174,14 +181,22 @@ impl ContextAllowlist {
     pub fn tools(&self) -> &BTreeSet<String> {
         &self.tools
     }
+
+    /// 链式注入产物白名单（H.10 冷产物指针防线）。
+    pub fn with_artifacts(mut self, ids: impl IntoIterator<Item = String>) -> Self {
+        self.artifacts.extend(ids);
+        self
+    }
 }
 
 impl CompiledContext {
-    /// 由入选白名单生成闸门用的本轮视野（含 `included_*` 的全量拷贝，有序去重）。
+    /// 由入选白名单生成闸门用的本轮视野（含 `included_*` 的全量拷贝，有序去重；
+    /// `artifacts` 默认空，由会话层经 `with_artifacts` 注入——H.10）。
     pub fn allowlist(&self) -> ContextAllowlist {
         ContextAllowlist {
             facts: self.included_fact_ids.iter().cloned().collect(),
             tools: self.included_tool_ids.iter().cloned().collect(),
+            artifacts: BTreeSet::new(),
         }
     }
 }
