@@ -385,3 +385,194 @@ fn report_is_strictly_read_only() {
     let after = snapshot_root(dir.path());
     assert_eq!(before, after, "report 前后 <root> 必须逐字节一致");
 }
+
+// ---------------------------------------------------------------------------
+// 5) 多会话分组与趋势（v2.20）：3 个 ev-qdr-<fid> 会话 + 1 条无法归属事件
+// ---------------------------------------------------------------------------
+
+use dendro_runtime::qoder_adapter::{FileCursor, QoderIngestState};
+
+fn qdr_id(fid: &str, line: usize, tag: &str) -> String {
+    format!("ev-qdr-{fid}-l{line}-deadbeef-0-{tag}")
+}
+
+fn seed_sessions_root(root: &Path) {
+    let mut sink = TraceSink::open(root.join("trace.jsonl"), "sessions-test").unwrap();
+    // 会话 a：2 ok + 1 摩擦（Edit）
+    for n in 1..=2 {
+        sink.append_with_id(
+            &qdr_id("aaaaaaaaaaaa", n, "step.act"),
+            step_act(&format!("qoder-a{n}"), "qoder", "Edit"),
+        )
+        .unwrap();
+    }
+    sink.append_with_id(
+        &qdr_id("aaaaaaaaaaaa", 3, "friction.detected"),
+        friction("Edit", "QODER_TOOL_ERROR"),
+    )
+    .unwrap();
+    // 会话 b：1 ok + 1 error + 3 摩擦（Bash×2 + Edit×1）
+    sink.append_with_id(
+        &qdr_id("bbbbbbbbbbbb", 1, "step.act"),
+        step_act("qoder-b1", "qoder", "Bash"),
+    )
+    .unwrap();
+    sink.append_with_id(
+        &qdr_id("bbbbbbbbbbbb", 2, "error"),
+        error("qoder.tool_error"),
+    )
+    .unwrap();
+    for n in 3..=4 {
+        sink.append_with_id(
+            &qdr_id("bbbbbbbbbbbb", n, "friction.detected"),
+            friction("Bash", "QODER_NONZERO_EXIT"),
+        )
+        .unwrap();
+    }
+    sink.append_with_id(
+        &qdr_id("bbbbbbbbbbbb", 5, "friction.detected"),
+        friction("Edit", "QODER_TOOL_ERROR"),
+    )
+    .unwrap();
+    // 会话 c：1 ok、零摩擦
+    sink.append_with_id(
+        &qdr_id("cccccccccccc", 1, "step.act"),
+        step_act("qoder-c1", "qoder", "Read"),
+    )
+    .unwrap();
+    // 无法归属事件（run 主循环 id 口径）→ unscoped
+    sink.append(
+        "run-123",
+        "step.act",
+        step_act("direct-tool.math.eval", "dispatch", "tool.math.eval"),
+    )
+    .unwrap();
+
+    // 状态文件：b 有 usage 累计（credits 2.5）；c usage_records=0（credits 必须保持 None）
+    let mut state = QoderIngestState::default();
+    state.files.insert(
+        "bbbbbbbbbbbb".into(),
+        FileCursor {
+            file_name: "b.jsonl".into(),
+            last_line_no: 5,
+            last_line_sha256: "bb".repeat(32),
+            first_line_sha256: "b1".repeat(32),
+            lines_ingested: 5,
+            usage_records: 10,
+            credits_total: 2.5,
+            token_unknown: 10,
+        },
+    );
+    state.files.insert(
+        "cccccccccccc".into(),
+        FileCursor {
+            file_name: "c.jsonl".into(),
+            last_line_no: 1,
+            last_line_sha256: "cc".repeat(32),
+            first_line_sha256: "c1".repeat(32),
+            lines_ingested: 1,
+            usage_records: 0,
+            credits_total: 0.0,
+            token_unknown: 0,
+        },
+    );
+    std::fs::write(
+        root.join("qoder_ingest_state.json"),
+        serde_json::to_vec_pretty(&state).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn sessions_group_by_fingerprint_with_exact_trends() {
+    let dir = tempdir().unwrap();
+    seed_sessions_root(dir.path());
+    let r = build_report(dir.path(), 10).unwrap();
+
+    // 4 组：3 会话 + unscoped（无法归属事件不丢弃）；排序 = ts 升序 → id 升序
+    assert_eq!(r.sessions.len(), 4);
+    let ids: Vec<&str> = r.sessions.iter().map(|s| s.session_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        ["aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc", "unscoped"]
+    );
+
+    let (a, b, c, u) = (
+        &r.sessions[0],
+        &r.sessions[1],
+        &r.sessions[2],
+        &r.sessions[3],
+    );
+    // 会话 a：2 ok、1 摩擦、率 1/2、首会话 delta=None、无 credits 数据源保持 None
+    assert_eq!((a.tool_ok, a.tool_error, a.friction_total), (2, 0, 1));
+    assert_eq!(a.friction_rate, Some(0.5));
+    assert_eq!(a.top_friction_key.as_deref(), Some("Edit×QODER_TOOL_ERROR"));
+    assert_eq!(a.friction_delta_vs_prev, None, "首会话不编造基线");
+    assert_eq!(a.credits_reference, None, "状态文件无该会话 → None 非 0");
+    assert!(a.first_ts.is_some() && a.last_ts >= a.first_ts);
+    // 会话 b：1 ok + 1 error、3 摩擦、率 3/2、delta=+2、credits=2.5（仅参考）
+    assert_eq!((b.tool_ok, b.tool_error, b.friction_total), (1, 1, 3));
+    assert_eq!(b.friction_rate, Some(1.5));
+    assert_eq!(
+        b.top_friction_key.as_deref(),
+        Some("Bash×QODER_NONZERO_EXIT"),
+        "并列外取 count 最大"
+    );
+    assert_eq!(b.friction_delta_vs_prev, Some(2));
+    assert_eq!(b.credits_reference, Some(2.5));
+    // 会话 c：零摩擦、delta=-3、usage_records=0 → credits 必须 None（绝不伪造 0）
+    assert_eq!(c.friction_total, 0);
+    assert_eq!(c.friction_rate, Some(0.0));
+    assert_eq!(c.top_friction_key, None);
+    assert_eq!(c.friction_delta_vs_prev, Some(-3));
+    assert_eq!(c.credits_reference, None);
+    // unscoped：无法归属的 step.act 落此组
+    assert_eq!(u.tool_ok, 1);
+    assert_eq!(u.friction_delta_vs_prev, Some(0));
+
+    // 诚实声明覆盖会话口径
+    assert!(r
+        .disclosure
+        .measured
+        .iter()
+        .any(|m| m.contains("ev-qdr-<fid12>") && m.contains("unscoped")));
+    assert!(r
+        .disclosure
+        .unknown
+        .iter()
+        .any(|m| m.contains("friction_delta_vs_prev=None")));
+}
+
+#[test]
+fn all_three_renderers_include_session_section_safely() {
+    let dir = tempdir().unwrap();
+    seed_sessions_root(dir.path());
+    // 注入含 HTML 的摩擦来源（转义防护覆盖会话表）
+    let mut sink = TraceSink::open(dir.path().join("trace.jsonl"), "xss2").unwrap();
+    sink.append_with_id(
+        &qdr_id("aaaaaaaaaaaa", 9, "friction.detected"),
+        friction("<b>x</b>", "QODER_TOOL_ERROR"),
+    )
+    .unwrap();
+    drop(sink);
+
+    let r = build_report(dir.path(), 10).unwrap();
+    // json：sessions 数组可反序列化回读
+    let json = render_json(&r);
+    assert!(json.contains("\"sessions\""));
+    let back: AuditReport = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.sessions, r.sessions);
+    // md：新段 + None 显示口径
+    let md = render_md(&r);
+    assert!(md.contains("## 多会话对比（按时间顺序）"));
+    assert!(md.contains("| aaaaaaaaaaaa |"), "{md}");
+    assert!(md.contains("无数据源"), "credits None → 无数据源");
+    assert!(md.contains("（—）"), "首会话 delta → —");
+    // html：新段 + 零 script + 转义防护
+    let html = render_html(&r);
+    assert!(html.contains("多会话对比（按时间顺序）"));
+    assert!(html.contains("<code>aaaaaaaaaaaa</code>"));
+    assert!(!html.contains("<script"));
+    assert!(html.contains("&lt;b&gt;"), "注入文本必须被 esc() 转义");
+    assert!(!html.contains("http://") && !html.contains("https://"));
+}

@@ -422,7 +422,8 @@ fn state_version() -> u32 {
     1
 }
 
-/// 单文件摄入游标（`<root>/qoder_ingest_state.json`，docs/03 v2.19）。
+/// 单文件摄入游标（`<root>/qoder_ingest_state.json`，docs/03 v2.19；v2.20 增补
+/// usage 累计三字段——report 的多会话 credits 参考列由此读取，serde default 向后兼容）。
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FileCursor {
     /// 仅文件名（不含目录，避免绝对路径泄漏）。
@@ -431,6 +432,15 @@ pub struct FileCursor {
     pub last_line_sha256: String,
     pub first_line_sha256: String,
     pub lines_ingested: u64,
+    /// 累计 usage 记录数（0 = 该文件从未见过 usage → report 侧 credits 保持 None）。
+    #[serde(default)]
+    pub usage_records: u64,
+    /// 累计 credits（仅审计参考，绝不并入 token 口径）。
+    #[serde(default)]
+    pub credits_total: f64,
+    /// 累计 token 维度全 0 的 usage 条数（盲区计数）。
+    #[serde(default)]
+    pub token_unknown: u64,
 }
 
 /// 已处理文件的游标集合；键 = `source_file_id`。
@@ -531,8 +541,14 @@ impl QoderIngestor {
         let mut state = load_state(&state_path);
         let mut start_idx = 0usize;
         let mut prev_ingested = 0u64;
+        let mut prev_usage_records = 0u64;
+        let mut prev_credits = 0.0f64;
+        let mut prev_token_unknown = 0u64;
         if let Some(c) = state.files.get(&file_id) {
             prev_ingested = c.lines_ingested;
+            prev_usage_records = c.usage_records;
+            prev_credits = c.credits_total;
+            prev_token_unknown = c.token_unknown;
             let prefix_ok = c.first_line_sha256 == first_sha;
             let boundary_ok = c.last_line_no == 0
                 || (lines.len() >= c.last_line_no
@@ -674,6 +690,9 @@ impl QoderIngestor {
             }
         }
         stats.pending_unmatched = pending.len();
+        let new_usage_records = usage.records as u64;
+        let new_credits = usage.credits_total;
+        let new_token_unknown = usage.token_source_unknown as u64;
         stats.usage = usage;
 
         if !dry_run {
@@ -688,6 +707,10 @@ impl QoderIngestor {
                     last_line_sha256: last_sha,
                     first_line_sha256: first_sha,
                     lines_ingested: prev_ingested + (lines.len() - start_idx) as u64,
+                    // usage 累计（v2.20）：游标跳过的旧行不重扫，历史累计只增不减
+                    usage_records: prev_usage_records + new_usage_records,
+                    credits_total: prev_credits + new_credits,
+                    token_unknown: prev_token_unknown + new_token_unknown,
                 },
             );
             save_state(&state_path, &state)?;

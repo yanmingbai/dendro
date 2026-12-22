@@ -73,7 +73,8 @@ pub use qoder_adapter::{
 };
 pub use report::{
     build_report, esc as html_escape, render_html, render_json, render_md, write_output,
-    AuditReport, Disclosure, ImprovementDelta, OverviewKpi, TopFrictionItem, PENDING_BASELINE,
+    AuditReport, Disclosure, ImprovementDelta, OverviewKpi, SessionSummary, TopFrictionItem,
+    PENDING_BASELINE,
 };
 pub use review::{proposal_from_candidate, LedgerOutcome, PendingItem, ProposalLedger, Reviewer};
 pub use run::{

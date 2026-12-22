@@ -15,6 +15,8 @@ use dendro_store::{Result, StoreError, TraceStore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::qoder_adapter::QoderIngestState;
+
 /// 无基线时的显式占位（绝不编造提升数字）。
 pub const PENDING_BASELINE: &str = "pending_baseline";
 
@@ -73,6 +75,31 @@ pub struct ImprovementDelta {
     pub benefit: String,
 }
 
+/// 会话维度汇总（v2.20）：按事件 id 的幂等指纹前缀 `ev-qdr-<fid>` 归属源会话，
+/// 无法归属的事件统一入 `"unscoped"`（绝不静默丢弃）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    /// `source_file_id`（12 位）或 `"unscoped"`。
+    pub session_id: String,
+    /// 会话内最早/最晚事件时间（RFC3339 字符串，字典序即时序）。
+    pub first_ts: Option<String>,
+    pub last_ts: Option<String>,
+    pub tool_ok: usize,
+    pub tool_error: usize,
+    pub tool_blocked: usize,
+    pub tool_mismatch: usize,
+    pub friction_total: u64,
+    /// friction_total / 闭环总数；分母 0 → None（不以 0 冒充）。
+    pub friction_rate: Option<f64>,
+    /// 头号摩擦 `"tool×code"`；无摩擦 → None。
+    pub top_friction_key: Option<String>,
+    /// 来自 `qoder_ingest_state.json` 的累计 credits（仅 usage_records>0 时 Some，
+    /// 无数据源 → None，**绝不伪造 0**）。
+    pub credits_reference: Option<f64>,
+    /// 与排序后上一会话的摩擦数变化；首会话 None（不编造基线）。
+    pub friction_delta_vs_prev: Option<i64>,
+}
+
 /// 诚实声明区：四类口径严格分列。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Disclosure {
@@ -95,6 +122,8 @@ pub struct AuditReport {
     pub proposals_total: usize,
     pub kpi: OverviewKpi,
     pub top_friction: Vec<TopFrictionItem>,
+    /// 多会话对比（按 first_ts → session_id 排序，v2.20）。
+    pub sessions: Vec<SessionSummary>,
     pub improvements: Vec<ImprovementDelta>,
     pub disclosure: Disclosure,
 }
@@ -232,6 +261,64 @@ pub fn build_report(root: &Path, top_n: usize) -> Result<AuditReport> {
         None
     };
 
+    // 会话维度聚合（v2.20）：第二遍扫描，与全局完全相同的确定性分类规则
+    let mut sessions_agg: BTreeMap<String, SessionAgg> = BTreeMap::new();
+    for ev in &events {
+        let tag = ev.get("event").and_then(Value::as_str).unwrap_or_default();
+        let eid = ev
+            .get("event_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let s = sessions_agg.entry(session_of(eid)).or_default();
+        s.events += 1;
+        if let Some(ts) = ev.get("ts_wall").and_then(Value::as_str) {
+            s.first_ts = Some(
+                s.first_ts
+                    .as_ref()
+                    .map_or(ts.to_string(), |f: &String| f.clone().min(ts.to_string())),
+            );
+            s.last_ts = Some(
+                s.last_ts
+                    .as_ref()
+                    .map_or(ts.to_string(), |l: &String| l.clone().max(ts.to_string())),
+            );
+        }
+        match tag {
+            "step.act" => {
+                if ev.get("status").and_then(Value::as_str) == Some("ok") {
+                    s.tool_ok += 1;
+                }
+            }
+            "error" => {
+                let class = ev
+                    .get("class")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                *s.error_by_class.entry(class).or_insert(0) += 1;
+            }
+            "friction.detected" => {
+                s.friction += 1;
+                let tool = ev
+                    .get("wanted")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string();
+                let code = ev
+                    .get("feasible_path")
+                    .and_then(Value::as_str)
+                    .map(extract_code)
+                    .unwrap_or_else(|| "unspecified".to_string());
+                if code == "QODER_INTERRUPTED" {
+                    s.interrupted += 1;
+                }
+                *s.friction_groups.entry((tool, code)).or_insert(0) += 1;
+            }
+            _ => {}
+        }
+    }
+    let sessions = build_sessions(&sessions_agg, root);
+
     // artifacts/ 目录元数据（只读）
     let artifacts_dir = root.join("artifacts");
     if artifacts_dir.is_dir() {
@@ -280,7 +367,7 @@ pub fn build_report(root: &Path, top_n: usize) -> Result<AuditReport> {
         malformed_evidence.as_deref(),
         &proposals,
     );
-    let disclosure = build_disclosure(&kpi, idea_logged, task_ends, &proposals);
+    let disclosure = build_disclosure(&kpi, idea_logged, task_ends, &proposals, &sessions);
 
     Ok(AuditReport {
         root: root.to_string_lossy().into_owned(),
@@ -289,9 +376,118 @@ pub fn build_report(root: &Path, top_n: usize) -> Result<AuditReport> {
         proposals_total: proposals.len(),
         kpi,
         top_friction: top,
+        sessions,
         improvements,
         disclosure,
     })
+}
+
+/// 会话聚合中间态（与全局 KPI 同一套确定性分类规则）。
+#[derive(Default)]
+struct SessionAgg {
+    events: usize,
+    first_ts: Option<String>,
+    last_ts: Option<String>,
+    tool_ok: usize,
+    error_by_class: BTreeMap<String, usize>,
+    interrupted: usize,
+    friction: u64,
+    friction_groups: BTreeMap<(String, String), usize>,
+}
+
+/// 事件归属：确定性 event_id 前缀 `ev-qdr-<fid12>` → fid；其余 → `unscoped`（不丢弃）。
+fn session_of(event_id: &str) -> String {
+    if let Some(rest) = event_id.strip_prefix("ev-qdr-") {
+        if let Some(fid) = rest.split('-').next() {
+            if fid.len() == 12 && fid.chars().all(|c| c.is_ascii_hexdigit()) {
+                return fid.to_string();
+            }
+        }
+    }
+    "unscoped".to_string()
+}
+
+/// 组装会话汇总：credits 参考从 `<root>/qoder_ingest_state.json` 读取
+/// （仅 usage_records>0 → Some，无数据源保持 None 绝不伪造 0）；
+/// 排序 = first_ts 升序（无时间戳排最后）→ session_id 升序；delta 与上一会话比。
+fn build_sessions(agg: &BTreeMap<String, SessionAgg>, root: &Path) -> Vec<SessionSummary> {
+    let state: QoderIngestState = std::fs::read(root.join("qoder_ingest_state.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+
+    let mut sessions: Vec<SessionSummary> = agg
+        .iter()
+        .map(|(sid, a)| {
+            let mismatch = a
+                .error_by_class
+                .get("qoder.malformed_line")
+                .copied()
+                .unwrap_or(0);
+            let gate = a
+                .error_by_class
+                .get("tool.out_of_vision")
+                .copied()
+                .unwrap_or(0)
+                + a.error_by_class
+                    .get("tool.unknown_target")
+                    .copied()
+                    .unwrap_or(0);
+            let tool_error = a
+                .error_by_class
+                .get("qoder.tool_error")
+                .copied()
+                .unwrap_or(0)
+                .saturating_sub(a.interrupted);
+            let tool_blocked = gate + a.interrupted;
+            let closures = a.tool_ok + tool_error + tool_blocked + mismatch;
+            // 头号摩擦：count 最大；并列取 (tool, code) 字典序最小（BTreeMap 升序 + 严格大于）
+            let top_friction_key = a
+                .friction_groups
+                .iter()
+                .fold(None::<((String, String), usize)>, |acc, (k, n)| match acc {
+                    Some((_, best)) if best >= *n => acc,
+                    _ => Some((k.clone(), *n)),
+                })
+                .map(|((tool, code), _)| format!("{tool}×{code}"));
+            let credits_reference = state
+                .files
+                .get(sid)
+                .filter(|c| c.usage_records > 0)
+                .map(|c| c.credits_total);
+            SessionSummary {
+                session_id: sid.clone(),
+                first_ts: a.first_ts.clone(),
+                last_ts: a.last_ts.clone(),
+                tool_ok: a.tool_ok,
+                tool_error,
+                tool_blocked,
+                tool_mismatch: mismatch,
+                friction_total: a.friction,
+                friction_rate: if closures > 0 {
+                    Some(a.friction as f64 / closures as f64)
+                } else {
+                    None
+                },
+                top_friction_key,
+                credits_reference,
+                friction_delta_vs_prev: None, // 排序后统一填
+            }
+        })
+        .collect();
+
+    sessions.sort_by(|a, b| match (&a.first_ts, &b.first_ts) {
+        (Some(x), Some(y)) => x.cmp(y),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+    let mut prev: Option<u64> = None;
+    for s in &mut sessions {
+        s.friction_delta_vs_prev = prev.map(|p| s.friction_total as i64 - p as i64);
+        prev = Some(s.friction_total);
+    }
+    sessions
 }
 
 fn read_jsonl_values(path: &Path) -> Vec<Value> {
@@ -413,11 +609,24 @@ fn build_disclosure(
     idea_logged: usize,
     task_ends: usize,
     proposals: &[Value],
+    sessions: &[SessionSummary],
 ) -> Disclosure {
     let mut d = Disclosure::default();
     d.measured.push(format!(
         "工具闭环计数（ok/error/blocked/mismatch）、摩擦计数、护栏事件、artifacts 文件数与字节、direct 计数：直接来自 trace.jsonl 事件与盘上文件（{} 条事件实扫）",
         kpi.tool_ok + kpi.tool_error + kpi.tool_blocked + kpi.tool_mismatch + kpi.friction_total
+    ));
+    let unscoped = sessions
+        .iter()
+        .find(|s| s.session_id == "unscoped")
+        .map(|s| {
+            s.tool_ok + s.tool_error + s.tool_blocked + s.tool_mismatch + s.friction_total as usize
+        })
+        .unwrap_or(0);
+    d.measured.push(format!(
+        "会话分组：按 event_id 确定性前缀 ev-qdr-<fid12> 归属源会话（共 {} 组）；无法归属的事件全部入 unscoped（{} 条闭环/摩擦计数，绝不静默丢弃）",
+        sessions.len(),
+        unscoped
     ));
     if idea_logged > 0 {
         d.measured.push(format!(
@@ -438,11 +647,16 @@ fn build_disclosure(
         ));
     }
     d.reference_only.push(
-        "credits_reference：Qoder credits 仅平台侧计量，本报告不将其并入任何 token 合计；当前 trace 不持久化该数据源".into(),
+        "credits_reference（全局与 sessions[]）：来自 qoder_ingest_state.json 游标累计（v2.20 起随增量摄入累计），仅平台侧计量参考，**绝不并入任何 token 合计**".into(),
     );
     d.unknown.push(
-        "token_unknown_ratio / credits_reference：Qoder 适配器的 usage 盲区统计只在 ingest-qoder CLI 简报输出、不落 trace——本目录账本无此数据源，显式标 unknown（重跑 ingest-qoder 可得）".into(),
+        "token_unknown_ratio：Qoder 适配器的 usage 盲区占比只在 ingest-qoder CLI 简报输出、不落 trace——显式标 unknown（重跑 ingest-qoder 可得）".into(),
     );
+    d.unknown.push(
+        "sessions[].credits_reference=None 的会话：状态文件缺失或该会话 usage_records=0（旧游标无累计），保持 None 绝不伪造 0".into(),
+    );
+    d.unknown
+        .push("sessions[0].friction_delta_vs_prev=None：首会话无上一会话基线，不编造".into());
     if kpi.direct_ratio.is_none() {
         d.unknown
             .push("direct_ratio：工具闭环总数为 0，占比无定义（不以 0 冒充）".into());
@@ -510,6 +724,29 @@ pub fn render_md(report: &AuditReport) -> String {
             ));
         }
     }
+    out.push_str("\n## 多会话对比（按时间顺序）\n\n");
+    if report.sessions.is_empty() {
+        out.push_str("（无会话事件）\n");
+    } else {
+        out.push_str("| 会话 ID | 工具闭环(ok/err) | 摩擦数(变化) | 摩擦率 | 头号摩擦 | credits(参考) |\n|---|---|---|---|---|---|\n");
+        for s in &report.sessions {
+            out.push_str(&format!(
+                "| {} | {}/{} | {}{} | {} | {} | {} |\n",
+                cell(&s.session_id),
+                s.tool_ok,
+                s.tool_error,
+                s.friction_total,
+                delta_str(s.friction_delta_vs_prev),
+                s.friction_rate
+                    .map(|r| format!("{:.1}%", r * 100.0))
+                    .unwrap_or_else(|| "—".into()),
+                s.top_friction_key.as_deref().unwrap_or("—"),
+                s.credits_reference
+                    .map(|c| format!("{c:.2}"))
+                    .unwrap_or_else(|| "无数据源".into()),
+            ));
+        }
+    }
     out.push_str("\n## 问题 → 改进 → 好处\n\n");
     if report.improvements.is_empty() {
         out.push_str("（本目录账本暂无可派生的改进记录）\n");
@@ -551,6 +788,15 @@ fn cell(text: &str) -> String {
 fn ratio_str(r: Option<f64>) -> String {
     r.map(|v| format!("{:.1}%", v * 100.0))
         .unwrap_or_else(|| "无定义".into())
+}
+
+/// 摩擦变化列：None → `—`（首会话不编造基线）；有值带符号。
+fn delta_str(d: Option<i64>) -> String {
+    match d {
+        None => "（—）".into(),
+        Some(v) if v > 0 => format!("（+{v}）"),
+        Some(v) => format!("（{v}）"),
+    }
 }
 
 fn opt_u64(v: Option<u64>) -> String {
@@ -602,6 +848,56 @@ pub fn render_html(report: &AuditReport) -> String {
     if delta_rows.is_empty() {
         delta_rows = "<tr><td colspan=\"6\">（本目录账本暂无可派生的改进记录）</td></tr>".into();
     }
+    // 多会话对比行：摩擦数与 credits 各配纯 CSS 条形（相对各列最大值）
+    let max_friction = report
+        .sessions
+        .iter()
+        .map(|s| s.friction_total)
+        .max()
+        .unwrap_or(0);
+    let max_credits = report
+        .sessions
+        .iter()
+        .filter_map(|s| s.credits_reference)
+        .fold(0.0f64, |a, b| a.max(b));
+    let mut session_rows = String::new();
+    for s in &report.sessions {
+        let fr_pct = if max_friction > 0 {
+            s.friction_total as f64 / max_friction as f64 * 100.0
+        } else {
+            0.0
+        };
+        let cred_cell = match s.credits_reference {
+            Some(c) => {
+                let pct = if max_credits > 0.0 {
+                    c / max_credits * 100.0
+                } else {
+                    0.0
+                };
+                format!(
+                    "<div class=\"bar\"><div class=\"fill\" style=\"width:{pct:.1}%;background:#79c\"></div><span>{c:.2}</span></div>"
+                )
+            }
+            None => "无数据源".to_string(),
+        };
+        session_rows.push_str(&format!(
+            "<tr><td><code>{}</code></td><td>{}/{}（blocked {}，mismatch {}）</td><td><div class=\"bar\"><div class=\"fill\" style=\"width:{fr_pct:.1}%;background:#c90\"></div><span>{}{}</span></div></td><td>{}</td><td>{}</td><td>{cred_cell}</td></tr>",
+            esc(&s.session_id),
+            s.tool_ok,
+            s.tool_error,
+            s.tool_blocked,
+            s.tool_mismatch,
+            s.friction_total,
+            esc(&delta_str(s.friction_delta_vs_prev)),
+            s.friction_rate
+                .map(|r| format!("{:.1}%", r * 100.0))
+                .unwrap_or_else(|| "—".into()),
+            esc(s.top_friction_key.as_deref().unwrap_or("—")),
+        ));
+    }
+    if session_rows.is_empty() {
+        session_rows = "<tr><td colspan=\"6\">（无会话事件）</td></tr>".into();
+    }
     let disclosure_block = |title: &str, items: &[String]| -> String {
         let lis: String = items
             .iter()
@@ -610,7 +906,7 @@ pub fn render_html(report: &AuditReport) -> String {
         format!("<div class=\"card\"><h3>{title}</h3><ul>{lis}</ul></div>")
     };
     format!(
-        "<!DOCTYPE html>\n<html lang=\"zh\">\n<head>\n<meta charset=\"utf-8\">\n<title>年轮审计对比面板</title>\n<style>\nbody{{font-family:system-ui,sans-serif;margin:24px;background:#fafafa;color:#222}}\nh1{{font-size:22px}}h2{{font-size:17px;margin-top:28px;border-left:4px solid #4a7;padding-left:8px}}\n.cards{{display:flex;flex-wrap:wrap;gap:12px}}.card{{background:#fff;border:1px solid #ddd;border-radius:8px;padding:12px 16px;min-width:180px;box-shadow:0 1px 2px rgba(0,0,0,.05)}}\n.card .num{{font-size:26px;font-weight:700}}.card .lbl{{color:#666;font-size:12px}}\n.card h3{{font-size:13px;margin:0 0 6px}}.card ul{{margin:0;padding-left:18px;font-size:12px;color:#444}}\n.bar{{position:relative;background:#eee;border-radius:4px;height:18px;min-width:140px}}\n.bar .fill{{height:100%;border-radius:4px}}.bar span{{position:absolute;left:6px;top:0;font-size:11px;line-height:18px}}\ntable{{border-collapse:collapse;width:100%;background:#fff;font-size:13px}}\nth,td{{border:1px solid #ddd;padding:6px 8px;text-align:left;vertical-align:top}}th{{background:#f0f0f0}}\n.ev{{font-family:monospace;font-size:11px;color:#555;word-break:break-all}}\ncode{{background:#f4f4f4;padding:1px 4px;border-radius:3px;font-size:12px}}\n.meta{{color:#666;font-size:12px}}\n</style>\n</head>\n<body>\n<h1>年轮审计对比面板</h1>\n<p class=\"meta\">root: <code>{root}</code>｜生成于 {ts}｜事件 {evs} 条｜提案 {props} 条｜<b>只读派生，未改动任何账本</b></p>\n<h2>总览 KPI</h2>\n<div class=\"cards\">\n<div class=\"card\"><div class=\"num\">{ok}</div><div class=\"lbl\">工具闭环 ok</div>{bar_ok}</div>\n<div class=\"card\"><div class=\"num\">{err}</div><div class=\"lbl\">error</div>{bar_err}</div>\n<div class=\"card\"><div class=\"num\">{blk}</div><div class=\"lbl\">blocked（闸门拦截）</div>{bar_blk}</div>\n<div class=\"card\"><div class=\"num\">{mis}</div><div class=\"lbl\">mismatch（畸形）</div>{bar_mis}</div>\n<div class=\"card\"><div class=\"num\">{fr}</div><div class=\"lbl\">摩擦事件</div></div>\n<div class=\"card\"><div class=\"num\">{gr}</div><div class=\"lbl\">护栏落盘审计</div></div>\n<div class=\"card\"><div class=\"num\">{af}</div><div class=\"lbl\">artifacts 文件（{ab} 字节）</div></div>\n<div class=\"card\"><div class=\"num\">{dr}</div><div class=\"lbl\">direct 零 token 直通占比</div></div>\n</div>\n<h2>Token 口径（严格分列，绝不混加）</h2>\n<table><tr><th>口径</th><th>值</th><th>说明</th></tr>\n<tr><td>实耗 api_tokens</td><td>{api}</td><td>Σ idea.logged tokens_used（后端实回传）</td></tr>\n<tr><td>估算（叠加口径）</td><td>{est}</td><td>Σ task.end tokens_est = 编译估算 + 实耗，含估算成分</td></tr>\n<tr><td>token_source=unknown 占比</td><td>{unk}</td><td>trace 不持久化 usage 盲区统计（重跑 ingest-qoder 可得）</td></tr>\n<tr><td>credits 参考</td><td>{cred}</td><td>仅平台侧计量参考，不并入任何合计</td></tr></table>\n<h2>Top 摩擦榜（tool × error_code）</h2>\n<table><tr><th>工具</th><th>错误码</th><th>次数</th><th>占比</th><th>样本事件</th></tr>{friction_rows}</table>\n<h2>问题 → 改进 → 好处</h2>\n<table><tr><th>发现了什么问题</th><th>做了什么改进</th><th>证据 id</th><th>before</th><th>after</th><th>好处</th></tr>{delta_rows}</table>\n<h2>诚实声明</h2>\n<div class=\"cards\">{d_measured}{d_estimated}{d_reference}{d_unknown}</div>\n</body>\n</html>\n",
+        "<!DOCTYPE html>\n<html lang=\"zh\">\n<head>\n<meta charset=\"utf-8\">\n<title>年轮审计对比面板</title>\n<style>\nbody{{font-family:system-ui,sans-serif;margin:24px;background:#fafafa;color:#222}}\nh1{{font-size:22px}}h2{{font-size:17px;margin-top:28px;border-left:4px solid #4a7;padding-left:8px}}\n.cards{{display:flex;flex-wrap:wrap;gap:12px}}.card{{background:#fff;border:1px solid #ddd;border-radius:8px;padding:12px 16px;min-width:180px;box-shadow:0 1px 2px rgba(0,0,0,.05)}}\n.card .num{{font-size:26px;font-weight:700}}.card .lbl{{color:#666;font-size:12px}}\n.card h3{{font-size:13px;margin:0 0 6px}}.card ul{{margin:0;padding-left:18px;font-size:12px;color:#444}}\n.bar{{position:relative;background:#eee;border-radius:4px;height:18px;min-width:140px}}\n.bar .fill{{height:100%;border-radius:4px}}.bar span{{position:absolute;left:6px;top:0;font-size:11px;line-height:18px}}\ntable{{border-collapse:collapse;width:100%;background:#fff;font-size:13px}}\nth,td{{border:1px solid #ddd;padding:6px 8px;text-align:left;vertical-align:top}}th{{background:#f0f0f0}}\n.ev{{font-family:monospace;font-size:11px;color:#555;word-break:break-all}}\ncode{{background:#f4f4f4;padding:1px 4px;border-radius:3px;font-size:12px}}\n.meta{{color:#666;font-size:12px}}\n</style>\n</head>\n<body>\n<h1>年轮审计对比面板</h1>\n<p class=\"meta\">root: <code>{root}</code>｜生成于 {ts}｜事件 {evs} 条｜提案 {props} 条｜<b>只读派生，未改动任何账本</b></p>\n<h2>总览 KPI</h2>\n<div class=\"cards\">\n<div class=\"card\"><div class=\"num\">{ok}</div><div class=\"lbl\">工具闭环 ok</div>{bar_ok}</div>\n<div class=\"card\"><div class=\"num\">{err}</div><div class=\"lbl\">error</div>{bar_err}</div>\n<div class=\"card\"><div class=\"num\">{blk}</div><div class=\"lbl\">blocked（闸门拦截）</div>{bar_blk}</div>\n<div class=\"card\"><div class=\"num\">{mis}</div><div class=\"lbl\">mismatch（畸形）</div>{bar_mis}</div>\n<div class=\"card\"><div class=\"num\">{fr}</div><div class=\"lbl\">摩擦事件</div></div>\n<div class=\"card\"><div class=\"num\">{gr}</div><div class=\"lbl\">护栏落盘审计</div></div>\n<div class=\"card\"><div class=\"num\">{af}</div><div class=\"lbl\">artifacts 文件（{ab} 字节）</div></div>\n<div class=\"card\"><div class=\"num\">{dr}</div><div class=\"lbl\">direct 零 token 直通占比</div></div>\n</div>\n<h2>Token 口径（严格分列，绝不混加）</h2>\n<table><tr><th>口径</th><th>值</th><th>说明</th></tr>\n<tr><td>实耗 api_tokens</td><td>{api}</td><td>Σ idea.logged tokens_used（后端实回传）</td></tr>\n<tr><td>估算（叠加口径）</td><td>{est}</td><td>Σ task.end tokens_est = 编译估算 + 实耗，含估算成分</td></tr>\n<tr><td>token_source=unknown 占比</td><td>{unk}</td><td>trace 不持久化 usage 盲区统计（重跑 ingest-qoder 可得）</td></tr>\n<tr><td>credits 参考</td><td>{cred}</td><td>仅平台侧计量参考，不并入任何合计</td></tr></table>\n<h2>Top 摩擦榜（tool × error_code）</h2>\n<table><tr><th>工具</th><th>错误码</th><th>次数</th><th>占比</th><th>样本事件</th></tr>{friction_rows}</table>\n<h2>多会话对比（按时间顺序）</h2>\n<table><tr><th>会话 ID</th><th>工具闭环(ok/err)</th><th>摩擦数(变化)</th><th>摩擦率</th><th>头号摩擦</th><th>credits(参考)</th></tr>{session_rows}</table>\n<h2>问题 → 改进 → 好处</h2>\n<table><tr><th>发现了什么问题</th><th>做了什么改进</th><th>证据 id</th><th>before</th><th>after</th><th>好处</th></tr>{delta_rows}</table>\n<h2>诚实声明</h2>\n<div class=\"cards\">{d_measured}{d_estimated}{d_reference}{d_unknown}</div>\n</body>\n</html>\n",
         root = esc(&report.root),
         ts = esc(&report.generated_at),
         evs = report.events_total,
@@ -637,6 +933,7 @@ pub fn render_html(report: &AuditReport) -> String {
                 .unwrap_or_else(|| "无数据源".into())
         ),
         friction_rows = friction_rows,
+        session_rows = session_rows,
         delta_rows = delta_rows,
         d_measured = disclosure_block("实测", &report.disclosure.measured),
         d_estimated = disclosure_block("估算", &report.disclosure.estimated),
