@@ -20,6 +20,7 @@ pub mod envelope;
 pub mod finder;
 pub mod friction;
 pub mod probe;
+pub mod propose;
 pub mod qoder_adapter;
 pub mod report;
 pub mod review;
@@ -67,6 +68,7 @@ pub use friction::{
     WorkspaceBuilder, DEFAULT_CONSTRAINTS, SUMMARY_MAX_CHARS,
 };
 pub use probe::{ProbeOutcome, ProbeRunner, ProbeVerdict};
+pub use propose::{friction_proposal_id, propose_from_friction, FrictionDraftInfo, ProposeOutcome};
 pub use qoder_adapter::{
     source_file_id, translate_line, FileCursor, LineTranslation, PendingToolUse, QoderIngestState,
     QoderIngestStats, QoderIngestor, UsageState,

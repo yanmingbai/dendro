@@ -7,6 +7,7 @@
 //!                    [--dry-run] [--live] [--max-tokens <n>] [--max-calls <n>] [--envelope]
 //! dendro-runtime ingest-qoder --root <dir> --input <path/to/session.jsonl> [--dry-run]
 //! dendro-runtime report --root <dir> [--format json|md|html] [--output <path>]
+//! dendro-runtime propose-from-friction --root <dir> [--min-count 5] [--top-n 5] [--dry-run]
 //! dendro-runtime demo-loop [--root <dir>]
 //! dendro-runtime tools-import --root <dir> --input <path|->
 //! dendro-runtime ingest-friction --root <dir> --input <path|-> ...
@@ -33,6 +34,7 @@ fn main() -> ExitCode {
         Some("run") => run_cmd(&args[1..]),
         Some("ingest-qoder") => ingest_qoder_cmd(&args[1..]),
         Some("report") => report_cmd(&args[1..]),
+        Some("propose-from-friction") => propose_from_friction_cmd(&args[1..]),
         Some("demo-loop") => demo_cmd(&args[1..]),
         Some("tools-import") => tools_import_cmd(&args[1..]),
         Some("self-model") => self_model_cmd(&args[1..]),
@@ -40,7 +42,7 @@ fn main() -> ExitCode {
         Some("review") => review_cmd(&args[1..]),
         _ => {
             eprintln!(
-                "用法:\n  dendro-runtime probe --root <dir> --fact <id> [--allow-cmd <prog>]... [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]\n  dendro-runtime run --input \"<task>\" [--root <dir>] [--max-input-tokens <n>] [--top-k <k>] [--dry-run] [--live] [--max-tokens <n>] [--max-calls <n>] [--envelope]\n  dendro-runtime ingest-qoder --root <dir> --input <path/to/session.jsonl> [--dry-run]\n  dendro-runtime report --root <dir> [--format json|md|html] [--output <path>]\n  dendro-runtime demo-loop [--root <dir>]\n  dendro-runtime tools-import --root <dir> --input <path|->\n  dendro-runtime self-model --root <dir> --window <label>\n  dendro-runtime ingest-friction --root <dir> --input <path|-> [--limit <n>] [--backend mock|dashscope] [--token-budget <n>] [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]\n  dendro-runtime review --root <dir> [--auto-decision approve|reject] [--reviewer <name>]"
+                "用法:\n  dendro-runtime probe --root <dir> --fact <id> [--allow-cmd <prog>]... [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]\n  dendro-runtime run --input \"<task>\" [--root <dir>] [--max-input-tokens <n>] [--top-k <k>] [--dry-run] [--live] [--max-tokens <n>] [--max-calls <n>] [--envelope]\n  dendro-runtime ingest-qoder --root <dir> --input <path/to/session.jsonl> [--dry-run]\n  dendro-runtime report --root <dir> [--format json|md|html] [--output <path>]\n  dendro-runtime propose-from-friction --root <dir> [--min-count 5] [--top-n 5] [--dry-run]\n  dendro-runtime demo-loop [--root <dir>]\n  dendro-runtime tools-import --root <dir> --input <path|->\n  dendro-runtime self-model --root <dir> --window <label>\n  dendro-runtime ingest-friction --root <dir> --input <path|-> [--limit <n>] [--backend mock|dashscope] [--token-budget <n>] [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]\n  dendro-runtime review --root <dir> [--auto-decision approve|reject] [--reviewer <name>]"
             );
             ExitCode::from(2)
         }
@@ -409,6 +411,99 @@ fn report_cmd(args: &[String]) -> ExitCode {
             println!("报表已写入: {out}（format={format}，只读派生，未改动 {root} 内任何账本）");
         }
         None => println!("{content}"),
+    }
+    ExitCode::SUCCESS
+}
+
+fn propose_from_friction_cmd(args: &[String]) -> ExitCode {
+    let Some(root) = parse_flag(args, "--root") else {
+        eprintln!("缺少 --root <dir>");
+        return ExitCode::from(2);
+    };
+    let parse_usize = |name: &str, default: usize| -> Option<usize> {
+        match parse_flag(args, name) {
+            Some(v) => v.parse::<usize>().ok(),
+            None => Some(default),
+        }
+    };
+    let Some(min_count) = parse_usize("--min-count", 5) else {
+        eprintln!("--min-count 需为非负整数");
+        return ExitCode::from(2);
+    };
+    let Some(top_n) = parse_usize("--top-n", 5) else {
+        eprintln!("--top-n 需为正整数");
+        return ExitCode::from(2);
+    };
+    let Some(top_n) = (top_n > 0).then_some(top_n) else {
+        eprintln!("--top-n 需为正整数（>0）");
+        return ExitCode::from(2);
+    };
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let outcome = match dendro_runtime::propose_from_friction(
+        std::path::Path::new(&root),
+        min_count,
+        top_n,
+        dry_run,
+    ) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("派生失败: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    println!(
+        "== 摩擦→待审草稿{} ==",
+        if dry_run {
+            "（dry-run，零写入）"
+        } else {
+            ""
+        }
+    );
+    println!(
+        "摩擦总数: {}｜达阈值组（count ≥ {min_count}，取前 {top_n}）: {}",
+        outcome.friction_total,
+        outcome.drafts.len()
+    );
+    for d in &outcome.drafts {
+        let mark = if d.already_exists {
+            "已存在（跳过）"
+        } else if dry_run {
+            "拟新建"
+        } else {
+            "已建草稿"
+        };
+        println!("  [{mark}] {}", d.title);
+        println!(
+            "        id={}｜evidence={} 条真实事件｜审批=人工（pending_review，绝不自动生效）",
+            d.proposal_id,
+            d.evidence_ids.len()
+        );
+        println!("        建议: {}", d.action_detail);
+    }
+    if outcome.drafts.is_empty() {
+        println!("  （无达阈值摩擦组，零草稿）");
+    }
+    if dry_run {
+        println!(
+            "拟新建 {} 条｜已存在 {} 条（正式跑将 skipped_existing）",
+            outcome.drafts.len() - outcome.skipped_existing.len(),
+            outcome.skipped_existing.len()
+        );
+    } else {
+        println!(
+            "新落库 {} 条｜skipped_existing {} 条｜容量拒绝 {} 条",
+            outcome.created.len(),
+            outcome.skipped_existing.len(),
+            outcome.capacity_blocked.len()
+        );
+        for msg in &outcome.capacity_blocked {
+            eprintln!("容量拒绝: {msg}");
+        }
+    }
+    println!("复核入口: dendro-runtime review --root {root}（一提案一裁决，草稿不批不生效）");
+    if !outcome.capacity_blocked.is_empty() {
+        return ExitCode::from(1);
     }
     ExitCode::SUCCESS
 }

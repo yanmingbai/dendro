@@ -160,8 +160,19 @@ impl ProposalLedger {
     ) -> Result<LedgerOutcome> {
         let proposal =
             proposal_from_candidate(candidate, source_trace_id, evidence_traces, Utc::now());
+        self.record(&proposal, source_trace_id)
+    }
+
+    /// H.13 直构提案（如摩擦草稿）的落库入口：跳过 `proposal_from_candidate` 映射，
+    /// 留痕与容量纪律与 `record_accepted` 完全一致。
+    pub fn record_draft(&mut self, proposal: &Proposal) -> Result<LedgerOutcome> {
+        let subject = proposal.proposal_id.clone();
+        self.record(proposal, &subject)
+    }
+
+    fn record(&mut self, proposal: &Proposal, error_subject: &str) -> Result<LedgerOutcome> {
         let target_ref = format!("{}:{}", kind_str(proposal.target.kind), proposal.target.id);
-        match self.store.put(&proposal) {
+        match self.store.put(proposal) {
             Ok(ProposalPutOutcome::Stored) => {
                 self.sink.append(
                     &proposal.proposal_id,
@@ -173,12 +184,14 @@ impl ProposalLedger {
                         detail: Some(proposal.evidence.summary.clone()),
                     }),
                 )?;
-                Ok(LedgerOutcome::Stored(proposal.proposal_id))
+                Ok(LedgerOutcome::Stored(proposal.proposal_id.clone()))
             }
-            Ok(ProposalPutOutcome::Duplicate) => Ok(LedgerOutcome::Duplicate(proposal.proposal_id)),
+            Ok(ProposalPutOutcome::Duplicate) => {
+                Ok(LedgerOutcome::Duplicate(proposal.proposal_id.clone()))
+            }
             Err(StoreError::Capacity(msg)) => {
                 self.sink.append(
-                    source_trace_id,
+                    error_subject,
                     "error",
                     EventKind::Error(dendro_proto::ErrorData {
                         class: "proposal.capacity".into(),
