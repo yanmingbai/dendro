@@ -54,6 +54,19 @@ pub trait ComputeBackend {
         snapshot: &WorkspaceSnapshot,
         abort: &AbortHandle,
     ) -> Result<ComputeResponse, ComputeError>;
+
+    /// H.3 协议 v2（docs/03 v2.15）：附带 H.7 编译产物 `prompt_text`（含核心工具签名、
+    /// 候选工具段与 tool_call 输出契约所需的全部视野）。**默认实现忽略 prompt 转发
+    /// `propose`**——既有后端（MockBackend 及任何旧 impl）零改动、行为不变。
+    fn propose_compiled(
+        &self,
+        snapshot: &WorkspaceSnapshot,
+        prompt_text: Option<&str>,
+        abort: &AbortHandle,
+    ) -> Result<ComputeResponse, ComputeError> {
+        let _ = prompt_text;
+        self.propose(snapshot, abort)
+    }
 }
 
 // ---------- MockBackend ----------
@@ -169,11 +182,26 @@ impl ComputeBackend for SubprocessJsonBackend {
         snapshot: &WorkspaceSnapshot,
         abort: &AbortHandle,
     ) -> Result<ComputeResponse, ComputeError> {
+        self.propose_compiled(snapshot, None, abort)
+    }
+
+    /// stdin 协议 v2：统一发送信封 `{"snapshot": …, "prompt_text": …}`（无编译产物时
+    /// `prompt_text` 为 null）；脚本侧兼容旧裸快照格式（无 `snapshot` 键即旧协议）。
+    fn propose_compiled(
+        &self,
+        snapshot: &WorkspaceSnapshot,
+        prompt_text: Option<&str>,
+        abort: &AbortHandle,
+    ) -> Result<ComputeResponse, ComputeError> {
         if let Err(aborted) = abort.check() {
             return Err(ComputeError::Aborted(aborted.reason));
         }
         let t0 = Instant::now();
-        let input = serde_json::to_vec(snapshot)
+        let envelope = serde_json::json!({
+            "snapshot": snapshot,
+            "prompt_text": prompt_text,
+        });
+        let input = serde_json::to_vec(&envelope)
             .map_err(|e| ComputeError::BackendError(format!("快照序列化失败: {e}")))?;
 
         let out_path = std::env::temp_dir().join(format!(

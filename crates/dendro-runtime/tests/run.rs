@@ -565,3 +565,52 @@ fn cli_envelope_flag_emits_valid_json() {
     assert!(env.summary.chars().count() <= 200);
     assert!(!env.meta.retryable);
 }
+
+#[test]
+fn envelope_cost_tokens_prefers_real_backend_usage() {
+    // 口径（docs/03 v2.15）：后端实回传为 total_tokens（输入+输出），
+    // meta.cost_tokens 实耗优先，不与 estimated_tokens 叠加；data 两者都透出。
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    seed_verified_fact(root, "run.fact.hello");
+    let backend =
+        MockBackend::new("mock-cost", distill_proposal(&["run.fact.hello"])).with_tokens(510);
+    let env = run_once_envelope(
+        root,
+        "把下载目录里的照片按日期重命名",
+        &RunOptions::default(),
+        &backend,
+    )
+    .unwrap();
+    assert_eq!(env.status, EnvelopeStatus::Ok);
+    assert_eq!(env.data["path"], serde_json::json!("proposed"));
+    assert_eq!(env.data["api_tokens"], serde_json::json!(510));
+    let est = env.data["estimated_tokens"].as_u64().unwrap();
+    assert!(est > 0);
+    assert_eq!(
+        env.meta.cost_tokens,
+        510,
+        "实耗优先：cost_tokens=api_tokens(510)，不是 est({est}) 也不是相加({})",
+        est + 510
+    );
+    // 对照：trace task.end.tokens_est 保持叠加口径（编译估算 + 后端实耗）
+    let store = TraceStore::open(trace(root)).unwrap();
+    let end = store
+        .all()
+        .iter()
+        .rev()
+        .find(|e| e.kind.tag() == "task.end")
+        .unwrap();
+    let json = serde_json::to_value(end).unwrap();
+    assert_eq!(json["tokens_est"].as_u64().unwrap(), est + 510);
+
+    // 无 API 调用的路径（Compiled/dry-run）：cost_tokens = 编译估算
+    let backend2 = MockBackend::new("mock-never-called", distill_proposal(&[]));
+    let opts = RunOptions {
+        dry_run: true,
+        ..RunOptions::default()
+    };
+    let env2 = run_once_envelope(root, "计算文本 dendro 的 sha256 摘要", &opts, &backend2).unwrap();
+    assert!(env2.meta.cost_tokens > 0);
+    assert_eq!(backend2.calls(), 0);
+}

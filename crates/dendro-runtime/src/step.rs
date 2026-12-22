@@ -116,6 +116,18 @@ impl ReasoningStep {
         backend: &dyn ComputeBackend,
         vision: Option<&ContextAllowlist>,
     ) -> Result<StepReport> {
+        self.run_with_prompt(snapshot, backend, vision, None)
+    }
+
+    /// H.3 协议 v2：额外携带 H.7 编译产物 `prompt_text` 传给后端
+    /// （`propose_compiled`；旧后端经默认实现忽略之，行为不变）。
+    pub fn run_with_prompt(
+        &mut self,
+        snapshot: &WorkspaceSnapshot,
+        backend: &dyn ComputeBackend,
+        vision: Option<&ContextAllowlist>,
+        prompt_text: Option<&str>,
+    ) -> Result<StepReport> {
         let subject = snapshot.trace_id.clone();
         let mut trace_event_ids = Vec::new();
 
@@ -165,7 +177,7 @@ impl ReasoningStep {
         }
 
         // 3) 算力调用
-        let response = match backend.propose(snapshot, &self.abort) {
+        let response = match backend.propose_compiled(snapshot, prompt_text, &self.abort) {
             Ok(r) => r,
             Err(ComputeError::Aborted(reason)) => {
                 let id = self.record_error(

@@ -379,3 +379,141 @@ fn subprocess_backend_roundtrip_and_failure() {
     assert!(matches!(report.verdict, StepVerdict::OutputInvalid(_)));
     assert_eq!(events_by_class(step3.trace_path())[0].0, "output.invalid");
 }
+
+// ---------------------------------------------------------------------------
+// H.3 协议 v2：prompt_text 透传（propose_compiled 默认实现 / 子进程信封）
+// ---------------------------------------------------------------------------
+
+use std::cell::RefCell;
+
+/// 记录 prompt_text 是否到达的最小后端（默认实现路径：只覆写 propose_compiled）。
+struct RecordingBackend {
+    inner: MockBackend,
+    seen: RefCell<Option<Option<String>>>,
+}
+
+impl dendro_runtime::ComputeBackend for RecordingBackend {
+    fn name(&self) -> &str {
+        "recording"
+    }
+    fn propose(
+        &self,
+        snapshot: &WorkspaceSnapshot,
+        abort: &AbortHandle,
+    ) -> Result<dendro_runtime::ComputeResponse, dendro_runtime::ComputeError> {
+        *self.seen.borrow_mut() = Some(None);
+        self.inner.propose(snapshot, abort)
+    }
+    fn propose_compiled(
+        &self,
+        snapshot: &WorkspaceSnapshot,
+        prompt_text: Option<&str>,
+        abort: &AbortHandle,
+    ) -> Result<dendro_runtime::ComputeResponse, dendro_runtime::ComputeError> {
+        *self.seen.borrow_mut() = Some(prompt_text.map(str::to_string));
+        self.inner.propose(snapshot, abort)
+    }
+}
+
+#[test]
+fn prompt_text_reaches_backend_via_run_with_prompt() {
+    let dir = tempdir().unwrap();
+    let backend = RecordingBackend {
+        inner: MockBackend::new("mock-strong", proposal(&["host.demo.ok"])),
+        seen: RefCell::new(None),
+    };
+    let mut step = ReasoningStep::open(
+        dir.path().join("t1.jsonl"),
+        AbortHandle::new(),
+        BudgetGuard::new(BudgetLimits::default()),
+    )
+    .unwrap();
+    let report = step
+        .run_with_prompt(
+            &snapshot(&["host.demo.ok"]),
+            &backend,
+            None,
+            Some("## 核心工具签名\n- tool.math.eval\n"),
+        )
+        .unwrap();
+    assert_eq!(report.verdict, StepVerdict::Accepted);
+    assert_eq!(
+        backend.seen.borrow().as_ref().unwrap().as_deref(),
+        Some("## 核心工具签名\n- tool.math.eval\n"),
+        "prompt_text 必须原样到达 propose_compiled"
+    );
+
+    // 旧入口 run_with_vision / run → prompt=None（默认委托，行为不变）
+    let backend2 = RecordingBackend {
+        inner: MockBackend::new("mock-strong", proposal(&["host.demo.ok"])),
+        seen: RefCell::new(None),
+    };
+    let mut step2 = ReasoningStep::open(
+        dir.path().join("t2.jsonl"),
+        AbortHandle::new(),
+        BudgetGuard::new(BudgetLimits::default()),
+    )
+    .unwrap();
+    step2
+        .run_with_vision(&snapshot(&["host.demo.ok"]), &backend2, None)
+        .unwrap();
+    assert!(
+        backend2
+            .seen
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .as_deref()
+            .is_none(),
+        "run_with_vision 必须传 prompt=None"
+    );
+}
+
+#[test]
+fn subprocess_backend_sends_envelope_with_prompt_text() {
+    let dir = tempdir().unwrap();
+    // 回显后端：tokens_used = prompt_text 字符数（null → 0），证明信封字段真实到达 stdin
+    let script = r#"
+import json, sys
+p = json.load(sys.stdin)
+assert "snapshot" in p, "stdin 必须是 v2 信封"
+prompt = p.get("prompt_text")
+prop = {
+    "proposal_summary": "envelope-ok",
+    "premise_ids": [],
+    "missing_slots": ["x"],
+    "confidence": "low",
+    "suggested_action": {"kind": "log_friction", "target": None, "detail": None},
+}
+print(json.dumps({"proposal": prop, "tokens_used": len(prompt) if prompt else 0}))
+"#;
+    let backend =
+        SubprocessJsonBackend::new("sub-echo", "python3", vec!["-c".into(), script.into()]);
+    let mut step = ReasoningStep::open(
+        dir.path().join("t3.jsonl"),
+        AbortHandle::new(),
+        BudgetGuard::new(BudgetLimits::default()),
+    )
+    .unwrap();
+    let prompt = "PROMPT-标记-12345";
+    let report = step
+        .run_with_prompt(&snapshot(&[]), &backend, None, Some(prompt))
+        .unwrap();
+    assert_eq!(report.verdict, StepVerdict::Accepted);
+    let resp = report.response.unwrap();
+    assert_eq!(
+        resp.tokens_used,
+        prompt.chars().count() as u64,
+        "prompt_text 必须经 stdin 信封原样到达子进程"
+    );
+
+    // propose()（无 prompt）→ 信封 prompt_text=null → 0
+    let mut step2 = ReasoningStep::open(
+        dir.path().join("t4.jsonl"),
+        AbortHandle::new(),
+        BudgetGuard::new(BudgetLimits::default()),
+    )
+    .unwrap();
+    let report2 = step2.run(&snapshot(&[]), &backend).unwrap();
+    assert_eq!(report2.response.unwrap().tokens_used, 0);
+}

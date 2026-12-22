@@ -105,6 +105,8 @@ pub enum RunOutcome {
         proposal_summary: String,
         api_calls: u64,
         estimated_tokens: usize,
+        /// 后端实回传 tokens（dashscope 口径 = usage.total_tokens）；无调用为 0。
+        api_tokens: u64,
         trace_event_ids: Vec<String>,
     },
     /// 非工具类 Accepted 草案落 ProposalLedger 待人工审批（H.5）。
@@ -113,6 +115,7 @@ pub enum RunOutcome {
         proposal_summary: String,
         api_calls: u64,
         estimated_tokens: usize,
+        api_tokens: u64,
         trace_event_ids: Vec<String>,
     },
     /// 执行闸门 fail-closed（越界 / 未登记 / handler 失败）。
@@ -121,6 +124,7 @@ pub enum RunOutcome {
         reason: String,
         api_calls: u64,
         estimated_tokens: usize,
+        api_tokens: u64,
         trace_event_ids: Vec<String>,
     },
     /// 幻觉前提 / 预算 / 中止 / 输出违例等被 ReasoningStep 拦下。
@@ -128,6 +132,7 @@ pub enum RunOutcome {
         verdict: StepVerdict,
         api_calls: u64,
         estimated_tokens: usize,
+        api_tokens: u64,
         trace_event_ids: Vec<String>,
     },
 }
@@ -417,10 +422,17 @@ fn run_once_inner(
         opts.abort.clone(),
         crate::budget::BudgetGuard::new(opts.budget),
     )?;
-    let report = step.run_with_vision(&snapshot, backend, Some(&allowlist))?;
+    // H.3 协议 v2：编译产物 prompt_text 随快照一并传后端（真实模型可见工具签名与候选段）
+    let report = step.run_with_prompt(
+        &snapshot,
+        backend,
+        Some(&allowlist),
+        Some(&compiled.prompt_text),
+    )?;
     ids.extend(report.trace_event_ids.iter().cloned());
     let api_calls = report.budget.usage.calls;
     let est = compiled.estimated_tokens;
+    let api_tokens = report.budget.usage.tokens;
 
     if !report.verdict.accepted() {
         let verdict = report.verdict.clone();
@@ -437,6 +449,7 @@ fn run_once_inner(
             verdict,
             api_calls,
             estimated_tokens: est,
+            api_tokens,
             trace_event_ids: ids,
         });
     }
@@ -472,6 +485,7 @@ fn run_once_inner(
                     proposal_summary: proposal.proposal_summary.clone(),
                     api_calls,
                     estimated_tokens: est,
+                    api_tokens,
                     trace_event_ids: ids,
                 })
             }
@@ -492,6 +506,7 @@ fn run_once_inner(
                     reason,
                     api_calls,
                     estimated_tokens: est,
+                    api_tokens,
                     trace_event_ids: ids,
                 })
             }
@@ -514,6 +529,7 @@ fn run_once_inner(
                     reason,
                     api_calls,
                     estimated_tokens: est,
+                    api_tokens,
                     trace_event_ids: ids,
                 })
             }
@@ -543,6 +559,7 @@ fn run_once_inner(
         proposal_summary: proposal.proposal_summary.clone(),
         api_calls,
         estimated_tokens: est,
+        api_tokens,
         trace_event_ids: ids,
     })
 }
@@ -715,6 +732,7 @@ fn outcome_to_envelope(
             proposal_summary,
             api_calls,
             estimated_tokens,
+            api_tokens,
             ..
         }) => {
             let mut e = ResponseEnvelope::new(
@@ -727,11 +745,12 @@ fn outcome_to_envelope(
                 "tool_id": tool_id,
                 "api_calls": api_calls,
                 "estimated_tokens": estimated_tokens,
+                "api_tokens": api_tokens,
                 "proposal_summary": proposal_summary,
                 "result": tool_result_json(&result),
             });
             e.meta.side_effects = true;
-            e.meta.cost_tokens = estimated_tokens as u64;
+            e.meta.cost_tokens = cost_tokens(estimated_tokens, api_tokens);
             e
         }
         Ok(RunOutcome::Proposed {
@@ -739,6 +758,7 @@ fn outcome_to_envelope(
             proposal_summary,
             api_calls,
             estimated_tokens,
+            api_tokens,
             ..
         }) => {
             let mut e = ResponseEnvelope::new(
@@ -752,11 +772,12 @@ fn outcome_to_envelope(
                 "proposal_summary": proposal_summary,
                 "api_calls": api_calls,
                 "estimated_tokens": estimated_tokens,
+                "api_tokens": api_tokens,
                 "review_hint": format!("dendro-runtime review --root {}", root.display()),
             });
             // 未执行任何副作用：仅落库待审（H.5）
             e.meta.side_effects = false;
-            e.meta.cost_tokens = estimated_tokens as u64;
+            e.meta.cost_tokens = cost_tokens(estimated_tokens, api_tokens);
             e
         }
         Ok(RunOutcome::Rejected {
@@ -764,6 +785,7 @@ fn outcome_to_envelope(
             reason,
             api_calls,
             estimated_tokens,
+            api_tokens,
             ..
         }) => {
             let mut e = ResponseEnvelope::new(request_id, EnvelopeStatus::Blocked, &reason);
@@ -778,14 +800,16 @@ fn outcome_to_envelope(
                 "reason": reason,
                 "api_calls": api_calls,
                 "estimated_tokens": estimated_tokens,
+                "api_tokens": api_tokens,
             });
-            e.meta.cost_tokens = estimated_tokens as u64;
+            e.meta.cost_tokens = cost_tokens(estimated_tokens, api_tokens);
             e
         }
         Ok(RunOutcome::Blocked {
             verdict,
             api_calls,
             estimated_tokens,
+            api_tokens,
             ..
         }) => {
             let summary = format!("{verdict:?}");
@@ -796,8 +820,9 @@ fn outcome_to_envelope(
                 "verdict": summary,
                 "api_calls": api_calls,
                 "estimated_tokens": estimated_tokens,
+                "api_tokens": api_tokens,
             });
-            e.meta.cost_tokens = estimated_tokens as u64;
+            e.meta.cost_tokens = cost_tokens(estimated_tokens, api_tokens);
             e
         }
         Err(RunError::P0ExceedsBudget { required, limit }) => {
@@ -835,6 +860,17 @@ fn outcome_to_envelope(
         duration_ms: 0, // 由 run_once_envelope 统一填
     };
     env
+}
+
+/// cost_tokens 口径（docs/03 v2.15）：后端实回传为 **total_tokens**（输入+输出总和，
+/// dashscope 适配器实测口径），与编译估算相加会重复计输入——**实耗优先**：
+/// api_tokens > 0 时取实耗，否则取编译估算（Direct/Compiled/dry-run 场景）。
+fn cost_tokens(estimated_tokens: usize, api_tokens: u64) -> u64 {
+    if api_tokens > 0 {
+        api_tokens
+    } else {
+        estimated_tokens as u64
+    }
 }
 
 /// StepVerdict → 闸门类别（blocked 信封的 data.gate）。
