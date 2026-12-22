@@ -24,7 +24,7 @@ pub enum CandidateSource {
     Registry,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidateTool {
     pub tool_id: String,
     pub summary: String,

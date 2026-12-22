@@ -11,6 +11,7 @@ pub mod abort;
 pub mod bridge;
 pub mod budget;
 pub mod compute;
+pub mod context;
 pub mod cycle;
 pub mod demo;
 pub mod dispatch;
@@ -32,6 +33,11 @@ pub use budget::{
 };
 pub use compute::{
     ComputeBackend, ComputeError, ComputeResponse, MockBackend, SubprocessJsonBackend,
+};
+pub use context::{
+    estimate_tokens, CompileError, CompiledContext, ContextBudget, ContextCompileRequest,
+    ContextCompiler, ContextFactInput, DropReason, DroppedEntry, DroppedReport, SessionTurnSummary,
+    BLOCK_OVERHEAD_TOKENS,
 };
 pub use cycle::{placeholder_output_hash, proposed_fact, CycleReport, FactCycle};
 pub use demo::{run_demo, DemoSummary, DEMO_ENV_VAR};
