@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 
 use dendro_runtime::envelope::EnvelopeStatus;
-use dendro_runtime::qoder_adapter::{translate_line, PendingToolUse, QoderIngestor, UsageState};
+use dendro_runtime::qoder_adapter::{
+    benign_probe_exit, translate_line, PendingToolUse, QoderIngestor, UsageState,
+};
 use dendro_store::TraceStore;
 use serde_json::{json, Value};
 use tempfile::tempdir;
@@ -494,4 +496,187 @@ fn truncated_or_rewritten_file_rewinds_explicitly() {
     assert!(!s3.rewound);
     assert_eq!(s3.skipped_duplicates, 2);
     assert_eq!(trace_len(ing.trace_path()), len1 + 1, "零增长");
+}
+
+// ---------------------------------------------------------------------------
+// 7) v2.22 假摩擦白名单：单段探测命令 exit 1 → 闭环照记、不产 friction、计数精确
+// ---------------------------------------------------------------------------
+
+fn assistant_line_cmd(tool_id: &str, tool: &str, cmd: &str) -> String {
+    json!({
+        "type": "assistant",
+        "message": {
+            "role": "assistant",
+            "content": [{ "type": "tool_use", "id": tool_id, "name": tool, "input": { "command": cmd } }],
+            "usage": {
+                "input_tokens": 0, "output_tokens": 0,
+                "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
+                "credits": 0.4, "context_usage_ratio": 0.2
+            }
+        }
+    })
+    .to_string()
+}
+
+#[test]
+fn benign_probe_exit_1_skips_friction_but_keeps_closed_loop() {
+    // 纯函数口径：五个白名单命令 + 单段 + exit 1 → true
+    for cmd in [
+        "grep foo bar.txt",
+        "rg needle file.rs",
+        "pgrep nginx",
+        "pkill stale_proc",
+        "test -e /nope",
+        "[ -f x ]",
+    ] {
+        assert!(
+            benign_probe_exit("Bash", Some(cmd), Some(1)),
+            "应判假摩擦: {cmd}"
+        );
+    }
+    assert!(
+        !benign_probe_exit("Bash", Some("grep a b"), Some(2)),
+        "exit 2 用法错绝不放行"
+    );
+    assert!(
+        !benign_probe_exit("Bash", Some("pkill x"), Some(143)),
+        "SIGTERM 反噬绝不放行"
+    );
+    assert!(
+        !benign_probe_exit("Bash", Some("cd d && grep a b"), Some(1)),
+        "复合链绝不放行"
+    );
+    assert!(
+        !benign_probe_exit("Bash", Some("grep \"a|b\" f"), Some(1)),
+        "含 | 字符即拒（保守）"
+    );
+    assert!(
+        !benign_probe_exit("Bash", None, Some(1)),
+        "命令缺失 fail-closed"
+    );
+    assert!(
+        !benign_probe_exit("Edit", Some("grep a b"), Some(1)),
+        "非 Bash 绝不放行"
+    );
+
+    // 全量摄入：5 条白名单 exit1 → error 照记、friction 零、benign_nonzero 精确
+    let dir = tempdir().unwrap();
+    let cases = [
+        ("tu-g", "grep foo bar.txt"),
+        ("tu-r", "rg needle file.rs"),
+        ("tu-p", "pgrep nginx"),
+        ("tu-k", "pkill stale_proc"),
+        ("tu-t", "test -e /nope"),
+    ];
+    let mut lines = Vec::new();
+    for (id, cmd) in cases {
+        lines.push(assistant_line_cmd(id, "Bash", cmd));
+        lines.push(user_result_line(
+            id,
+            json!(""),
+            false,
+            json!({ "exitCode": 1, "stderr": "" }),
+        ));
+    }
+    let session = write_session(dir.path(), &lines);
+    let mut ing = QoderIngestor::open(dir.path()).unwrap();
+    let stats = ing.ingest_file(&session, false).unwrap();
+
+    assert_eq!(stats.tool_ok, 0);
+    assert_eq!(
+        stats.tool_error, 5,
+        "假摩擦仍是非零退出，error 闭环必须照记"
+    );
+    assert_eq!(stats.benign_nonzero, 5);
+    assert!(
+        stats.friction_by_type.is_empty(),
+        "白名单命中不得产 friction: {:?}",
+        stats.friction_by_type
+    );
+    // trace：恰 5 条 error（class=qoder.tool_error），零 friction.detected、零 step.act
+    assert_eq!(tags(ing.trace_path()), vec![("error".to_string(), 5)]);
+    assert_eq!(error_classes(ing.trace_path()), vec!["qoder.tool_error"; 5]);
+    assert!(friction_types(ing.trace_path()).is_empty());
+
+    // 信封留痕口径：data.benign_nonzero=true + error_code 保持 QODER_NONZERO_EXIT（不伪装成 ok）
+    let mut pending: BTreeMap<String, PendingToolUse> = BTreeMap::new();
+    let mut usage = UsageState::default();
+    translate_line(
+        1,
+        "testfile0000",
+        "deadbeef",
+        &lines[0],
+        &mut pending,
+        &mut usage,
+    );
+    let trs = translate_line(
+        2,
+        "testfile0000",
+        "deadbeef",
+        &lines[1],
+        &mut pending,
+        &mut usage,
+    );
+    for tr in trs {
+        if let dendro_runtime::LineTranslation::Tool {
+            envelope, friction, ..
+        } = tr
+        {
+            assert_eq!(envelope.data["benign_nonzero"], json!(true));
+            assert_eq!(
+                envelope.meta.error_code.as_deref(),
+                Some("QODER_NONZERO_EXIT")
+            );
+            assert!(friction.is_none());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8) v2.22 保守边界（防误放）：exit 2 / 143 / 复合链 / python / ls 仍照常记摩擦
+// ---------------------------------------------------------------------------
+
+#[test]
+fn conservative_boundaries_still_land_friction() {
+    let dir = tempdir().unwrap();
+    let cases = [
+        ("tu-1", "grep -无效参数 foo", 2i64),
+        ("tu-2", "pkill victim_proc", 143),
+        ("tu-3", "cd /no_such && grep foo bar", 1),
+        ("tu-4", "python3 script.py", 1),
+        ("tu-5", "ls /definitely/missing", 1),
+    ];
+    let mut lines = Vec::new();
+    for (id, cmd, ec) in cases {
+        lines.push(assistant_line_cmd(id, "Bash", cmd));
+        lines.push(user_result_line(
+            id,
+            json!(""),
+            false,
+            json!({ "exitCode": ec, "stderr": "" }),
+        ));
+    }
+    // 命令缺失（无 tool_use 配对 → name=unknown）也必须 fail-closed 记摩擦
+    lines.push(user_result_line(
+        "tu-orphan",
+        json!("boom"),
+        true,
+        json!({ "exitCode": 1 }),
+    ));
+    let session = write_session(dir.path(), &lines);
+    let mut ing = QoderIngestor::open(dir.path()).unwrap();
+    let stats = ing.ingest_file(&session, false).unwrap();
+
+    assert_eq!(stats.benign_nonzero, 0, "任何边界情况都不得被误判假摩擦");
+    assert_eq!(stats.tool_error, 6);
+    assert_eq!(
+        stats.friction_by_type.get("manual_workaround"),
+        Some(&6),
+        "5 边界 + 1 未配对全部照常入摩擦账本: {:?}",
+        stats.friction_by_type
+    );
+    let f = friction_types(ing.trace_path());
+    assert_eq!(f.len(), 6);
+    // 复合链 exit1 首段失败 → FILE_NOT_FOUND 文本规则优先，仍记摩擦（白名单不接管）
+    assert!(tags(ing.trace_path()).contains(&("friction.detected".to_string(), 6)));
 }

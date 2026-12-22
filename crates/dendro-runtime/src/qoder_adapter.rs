@@ -30,6 +30,8 @@ pub struct PendingToolUse {
     pub tool_use_id: String,
     pub name: String,
     pub input_chars: usize,
+    /// Bash 的 `input.command` 原文（v2.22 假摩擦白名单需要；其余工具为 None）。
+    pub command: Option<String>,
 }
 
 /// usage 盲区的单遍扫描状态（assistant 行更新，tool 行读取）。
@@ -97,6 +99,8 @@ pub struct QoderIngestStats {
     pub skipped_duplicates: usize,
     /// 检测到源文件被截断/重写 → 显式回退全量重扫（靠 event_id 去重，不静默丢数据）。
     pub rewound: bool,
+    /// v2.22 假摩擦白名单命中数：Bash 单段探测命令正常 exit 1，闭环与 error 照记、**不产 friction**。
+    pub benign_nonzero: usize,
 }
 
 impl QoderIngestStats {
@@ -159,6 +163,37 @@ fn classify_failure(
         return ("QODER_NONZERO_EXIT", FrictionType::ManualWorkaround, true);
     }
     ("QODER_TOOL_ERROR", FrictionType::ManualWorkaround, true)
+}
+
+/// v2.22 假摩擦白名单（docs/03 H.11 幂等段后）：**保守**判定「探测语义命令的正常非零退出」。
+///
+/// 仅当 `tool=Bash`、`exit_code=1`、命令为**单段**（无 `&&`/`||`/`;`/`|`/换行，无 `$()`/反引号
+/// 替换）且首 token ∈ {grep, rg, pgrep, pkill, test, [} 才成立——这些命令的 exit 1 是
+/// 「无匹配/条件假」的正常语义，不是摩擦。其余一律 **false（fail-closed）**：exit 2（用法错）、
+/// exit 143（SIGTERM 反噬）、复合链（首段失败污染整链退出码）、命令缺失、其他工具或命令，
+/// 全部照常记摩擦。
+pub fn benign_probe_exit(tool_name: &str, command: Option<&str>, exit_code: Option<i64>) -> bool {
+    if tool_name != "Bash" || exit_code != Some(1) {
+        return false;
+    }
+    let Some(raw) = command.map(str::trim) else {
+        return false;
+    };
+    if raw.is_empty()
+        || raw.contains("&&")
+        || raw.contains("||")
+        || raw.contains(';')
+        || raw.contains('|')
+        || raw.contains("$(")
+        || raw.contains('`')
+        || raw.contains('\n')
+    {
+        return false;
+    }
+    matches!(
+        raw.split_whitespace().next().unwrap_or(""),
+        "grep" | "rg" | "pgrep" | "pkill" | "test" | "["
+    )
 }
 
 /// 单行翻译（纯函数：不写盘、不留痕；`pending`/`usage` 为单遍扫描的跨行状态）。
@@ -242,6 +277,10 @@ pub fn translate_line(
                                     .get("input")
                                     .map(|v| v.to_string().chars().count())
                                     .unwrap_or(0),
+                                command: item
+                                    .pointer("/input/command")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string),
                             },
                         );
                     }
@@ -269,6 +308,7 @@ pub fn translate_line(
                         tool_use_id: tuid.clone(),
                         name: "unknown".into(),
                         input_chars: 0,
+                        command: None,
                     });
                     out.push(translate_tool_result(
                         line_no,
@@ -374,6 +414,9 @@ fn translate_tool_result(
     }
 
     let (code, friction_type, retryable) = classify_failure(&lower, exit_code, interrupted);
+    // v2.22：探测语义命令的 exit 1 → 不产 friction，但闭环与 error 事件照记（不静默丢弃）
+    let benign = code == "QODER_NONZERO_EXIT"
+        && benign_probe_exit(&tool.name, tool.command.as_deref(), exit_code);
     let status = if code == "QODER_INTERRUPTED" {
         EnvelopeStatus::Blocked
     } else {
@@ -388,6 +431,9 @@ fn translate_tool_result(
     data["exit_code"] = exit_code.map(Value::from).unwrap_or(Value::Null);
     data["interrupted"] = Value::Bool(interrupted);
     data["error_excerpt"] = Value::String(clean_excerpt);
+    if benign {
+        data["benign_nonzero"] = Value::Bool(true);
+    }
     env.data = data;
     env.meta = EnvelopeMeta {
         duration_ms: 0,
@@ -396,15 +442,20 @@ fn translate_tool_result(
         error_code: Some(code.into()),
         retryable,
     };
+    let benign_note = if benign {
+        "，命中假摩擦白名单（单段探测命令 exit 1，按 v2.22 不产 friction）"
+    } else {
+        ""
+    };
     let message = format!(
-        "qoder 工具 {} 失败 [{code}] exit={exit_code:?} interrupted={interrupted}（line {line_no}，摘要已脱敏截断）",
+        "qoder 工具 {} 失败 [{code}] exit={exit_code:?} interrupted={interrupted}（line {line_no}，摘要已脱敏截断）{benign_note}",
         tool.name
     );
     LineTranslation::Tool {
         envelope: env,
         step_act: None,
         error_trace: Some(("qoder.tool_error".to_string(), message)),
-        friction: Some(friction_type),
+        friction: if benign { None } else { Some(friction_type) },
     }
 }
 
@@ -611,6 +662,9 @@ impl QoderIngestor {
                             EnvelopeStatus::Ok => stats.tool_ok += 1,
                             EnvelopeStatus::Blocked => stats.tool_blocked += 1,
                             _ => stats.tool_error += 1,
+                        }
+                        if envelope.data.get("benign_nonzero") == Some(&Value::Bool(true)) {
+                            stats.benign_nonzero += 1;
                         }
                         if !dry_run {
                             let mut any_new = false;

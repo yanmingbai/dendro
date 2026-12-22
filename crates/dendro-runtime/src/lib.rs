@@ -70,8 +70,8 @@ pub use friction::{
 pub use probe::{ProbeOutcome, ProbeRunner, ProbeVerdict};
 pub use propose::{friction_proposal_id, propose_from_friction, FrictionDraftInfo, ProposeOutcome};
 pub use qoder_adapter::{
-    source_file_id, translate_line, FileCursor, LineTranslation, PendingToolUse, QoderIngestState,
-    QoderIngestStats, QoderIngestor, UsageState,
+    benign_probe_exit, source_file_id, translate_line, FileCursor, LineTranslation, PendingToolUse,
+    QoderIngestState, QoderIngestStats, QoderIngestor, UsageState,
 };
 pub use report::{
     build_report, esc as html_escape, render_html, render_json, render_md, write_output,

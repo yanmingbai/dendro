@@ -358,6 +358,12 @@ fn ingest_qoder_cmd(args: &[String]) -> ExitCode {
             println!("  {t}: {n}");
         }
     }
+    if stats.benign_nonzero > 0 {
+        println!(
+            "假摩擦排除: {} 条 Bash 单段探测命令正常 exit 1（benign_nonzero；闭环与 error 照记，不产 friction）",
+            stats.benign_nonzero
+        );
+    }
     match stats.token_unknown_ratio() {
         Some(r) => println!(
             "usage 盲区: token_source=unknown 占比 {:.1}%（{} / {} 条 usage；credits 累计 {:.2} 仅审计参考）",
