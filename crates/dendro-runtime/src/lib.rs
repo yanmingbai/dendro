@@ -21,6 +21,7 @@ pub mod finder;
 pub mod friction;
 pub mod probe;
 pub mod qoder_adapter;
+pub mod report;
 pub mod review;
 pub mod run;
 pub mod self_model;
@@ -68,6 +69,10 @@ pub use friction::{
 pub use probe::{ProbeOutcome, ProbeRunner, ProbeVerdict};
 pub use qoder_adapter::{
     translate_line, LineTranslation, PendingToolUse, QoderIngestStats, QoderIngestor, UsageState,
+};
+pub use report::{
+    build_report, esc as html_escape, render_html, render_json, render_md, write_output,
+    AuditReport, Disclosure, ImprovementDelta, OverviewKpi, TopFrictionItem, PENDING_BASELINE,
 };
 pub use review::{proposal_from_candidate, LedgerOutcome, PendingItem, ProposalLedger, Reviewer};
 pub use run::{

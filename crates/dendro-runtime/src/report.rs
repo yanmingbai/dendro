@@ -1,0 +1,670 @@
+//! H.12 审计对比面板（docs/03 v2.18）：只读派生报表——「发现了什么问题 →
+//! 自主做了什么改进 → 带来什么好处」。扫描 `<root>` 的 trace.jsonl /
+//! proposals/proposals.jsonl / artifacts/ 元数据，确定性派生 `AuditReport`，
+//! 三种渲染器（json / md / 单文件 html，零外部依赖）。
+//!
+//! 诚实纪律：实测 / 估算 / 参考 / unknown 四类严格分列（`Disclosure`），
+//! 无前后基线的对比一律显式 `"pending_baseline"`，绝不编造提升百分比；
+//! 全程只读——不写 `<root>` 内任何账本文件。
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use chrono::Utc;
+use dendro_store::{Result, StoreError, TraceStore};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// 无基线时的显式占位（绝不编造提升数字）。
+pub const PENDING_BASELINE: &str = "pending_baseline";
+
+/// 总览 KPI（各口径严格分列，Option=None 表示数据源不存在，见 Disclosure）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct OverviewKpi {
+    /// step.act(status=ok) 全通道计数。
+    pub tool_ok: usize,
+    /// error(class=qoder.tool_error) 减去其中被归类为 blocked 的部分。
+    pub tool_error: usize,
+    /// 闸门拦截：error(class=tool.out_of_vision|tool.unknown_target) + 摩擦码 QODER_INTERRUPTED。
+    pub tool_blocked: usize,
+    /// error(class=qoder.malformed_line)。
+    pub tool_mismatch: usize,
+    pub friction_total: usize,
+    /// step.observe(channel=artifact) 护栏落盘审计事件数。
+    pub guardrail_events: usize,
+    /// `<root>/artifacts/` 文件数与总字节（盘上实测）。
+    pub artifact_files: usize,
+    pub artifact_bytes: u64,
+    /// step.act(step_id 前缀 "direct-") 计数与占比（分母=工具闭环总数，0 → None）。
+    pub direct_count: usize,
+    pub direct_ratio: Option<f64>,
+    /// Σ idea.logged 的 tokens_used（后端实回传，实测）。
+    pub api_tokens_sum: Option<u64>,
+    /// Σ task.end 的 tokens_est（**叠加口径**=编译估算+实耗，含估算成分）。
+    pub estimated_tokens_sum: Option<u64>,
+    /// usage 盲区占比：trace 不持久化 usage（Qoder 适配器仅在 CLI 简报输出）→ 恒 None，见 Disclosure。
+    pub token_unknown_ratio: Option<f64>,
+    /// credits 累计参考值：同上，trace 无该数据源 → 恒 None。
+    pub credits_reference: Option<f64>,
+}
+
+/// 摩擦榜单条目：按 (tool_name, error_code) 聚合。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TopFrictionItem {
+    pub tool_name: String,
+    pub error_code: String,
+    pub count: usize,
+    /// count / friction_total。
+    pub share: f64,
+    /// 样本来源事件 id（最多 3 条，可回溯 trace）。
+    pub sample_event_ids: Vec<String>,
+}
+
+/// 问题 → 改进 → 好处 对比记录。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImprovementDelta {
+    pub problem: String,
+    pub action: String,
+    /// 可追溯的事件 / 提案 / 产物 id。
+    pub evidence_id: String,
+    /// 无前后基线时显式 `pending_baseline`，绝不编造提升百分比。
+    pub before_metric: String,
+    pub after_metric: String,
+    pub benefit: String,
+}
+
+/// 诚实声明区：四类口径严格分列。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct Disclosure {
+    /// 直接来自账本事件/文件的实测值。
+    pub measured: Vec<String>,
+    /// 含估算成分的派生值。
+    pub estimated: Vec<String>,
+    /// 仅作参考、不参与任何合计的外部计量。
+    pub reference_only: Vec<String>,
+    /// 数据源缺失或恒未知的字段（显式列出，不伪造）。
+    pub unknown: Vec<String>,
+}
+
+/// 审计对比面板报表。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuditReport {
+    pub root: String,
+    pub generated_at: String,
+    pub events_total: usize,
+    pub proposals_total: usize,
+    pub kpi: OverviewKpi,
+    pub top_friction: Vec<TopFrictionItem>,
+    pub improvements: Vec<ImprovementDelta>,
+    pub disclosure: Disclosure,
+}
+
+/// 只读构建报表；`<root>` 为空目录时输出零值诚实报告（不报错、不创建任何文件）。
+pub fn build_report(root: &Path, top_n: usize) -> Result<AuditReport> {
+    let trace_path = root.join("trace.jsonl");
+    let events: Vec<Value> = if trace_path.exists() {
+        TraceStore::open(&trace_path)?
+            .all()
+            .iter()
+            .map(|e| serde_json::to_value(e).unwrap_or(Value::Null))
+            .collect()
+    } else {
+        vec![]
+    };
+
+    let mut kpi = OverviewKpi::default();
+    let mut error_by_class: BTreeMap<String, usize> = BTreeMap::new();
+    let mut friction_groups: BTreeMap<(String, String), (usize, Vec<String>)> = BTreeMap::new();
+    let mut interrupted = 0usize;
+    let mut api_tokens = 0u64;
+    let mut idea_logged = 0usize;
+    let mut est_tokens = 0u64;
+    let mut task_ends = 0usize;
+    let mut direct_evidence: Option<String> = None;
+    let mut guardrail_evidence: Vec<(String, u64)> = Vec::new();
+    let mut malformed_evidence: Option<String> = None;
+
+    for ev in &events {
+        let tag = ev.get("event").and_then(Value::as_str).unwrap_or_default();
+        let eid = ev
+            .get("event_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        match tag {
+            "step.act" => {
+                let ok = ev.get("status").and_then(Value::as_str) == Some("ok");
+                if ok {
+                    kpi.tool_ok += 1;
+                }
+                if ev
+                    .get("step_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.starts_with("direct-"))
+                {
+                    kpi.direct_count += 1;
+                    direct_evidence.get_or_insert(eid);
+                }
+            }
+            "error" => {
+                let class = ev
+                    .get("class")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                *error_by_class.entry(class.clone()).or_insert(0) += 1;
+                if class == "qoder.malformed_line" {
+                    malformed_evidence.get_or_insert(eid);
+                }
+            }
+            "friction.detected" => {
+                kpi.friction_total += 1;
+                let tool = ev
+                    .get("wanted")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string();
+                let code = ev
+                    .get("feasible_path")
+                    .and_then(Value::as_str)
+                    .map(extract_code)
+                    .unwrap_or_else(|| "unspecified".to_string());
+                if code == "QODER_INTERRUPTED" {
+                    interrupted += 1;
+                }
+                let g = friction_groups.entry((tool, code)).or_insert((0, vec![]));
+                g.0 += 1;
+                if g.1.len() < 3 {
+                    g.1.push(eid);
+                }
+            }
+            "step.observe" => {
+                if ev.get("channel").and_then(Value::as_str) == Some("artifact") {
+                    kpi.guardrail_events += 1;
+                    let chars = ev.get("element_count").and_then(Value::as_u64).unwrap_or(0);
+                    guardrail_evidence.push((eid, chars));
+                }
+            }
+            "idea.logged" => {
+                idea_logged += 1;
+                if let Some(content) = ev.get("content_redacted").and_then(Value::as_str) {
+                    api_tokens += parse_kv_u64(content, "tokens_used=");
+                }
+            }
+            "task.end" => {
+                task_ends += 1;
+                est_tokens += ev.get("tokens_est").and_then(Value::as_u64).unwrap_or(0);
+            }
+            _ => {}
+        }
+    }
+
+    // 闸门/错误分类（确定性规则表，docs/03 H.12）
+    let blocked_gate = error_by_class
+        .get("tool.out_of_vision")
+        .copied()
+        .unwrap_or(0)
+        + error_by_class
+            .get("tool.unknown_target")
+            .copied()
+            .unwrap_or(0)
+        + interrupted;
+    kpi.tool_blocked = blocked_gate;
+    kpi.tool_error = error_by_class
+        .get("qoder.tool_error")
+        .copied()
+        .unwrap_or(0)
+        .saturating_sub(interrupted);
+    kpi.tool_mismatch = error_by_class
+        .get("qoder.malformed_line")
+        .copied()
+        .unwrap_or(0);
+    if idea_logged > 0 {
+        kpi.api_tokens_sum = Some(api_tokens);
+    }
+    if task_ends > 0 {
+        kpi.estimated_tokens_sum = Some(est_tokens);
+    }
+    let closures = kpi.tool_ok + kpi.tool_error + kpi.tool_blocked + kpi.tool_mismatch;
+    kpi.direct_ratio = if closures > 0 {
+        Some(kpi.direct_count as f64 / closures as f64)
+    } else {
+        None
+    };
+
+    // artifacts/ 目录元数据（只读）
+    let artifacts_dir = root.join("artifacts");
+    if artifacts_dir.is_dir() {
+        if let Ok(rd) = std::fs::read_dir(&artifacts_dir) {
+            for entry in rd.flatten() {
+                if let Ok(meta) = entry.metadata() {
+                    if meta.is_file() {
+                        kpi.artifact_files += 1;
+                        kpi.artifact_bytes += meta.len();
+                    }
+                }
+            }
+        }
+    }
+
+    // 摩擦榜单：count 降序 → (tool, code) 升序
+    let mut top: Vec<TopFrictionItem> = friction_groups
+        .iter()
+        .map(|((tool, code), (n, ids))| TopFrictionItem {
+            tool_name: tool.clone(),
+            error_code: code.clone(),
+            count: *n,
+            share: if kpi.friction_total > 0 {
+                *n as f64 / kpi.friction_total as f64
+            } else {
+                0.0
+            },
+            sample_event_ids: ids.clone(),
+        })
+        .collect();
+    top.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| a.tool_name.cmp(&b.tool_name))
+            .then_with(|| a.error_code.cmp(&b.error_code))
+    });
+    top.truncate(top_n);
+
+    // 提案账本（只读逐行解析，不走 store API 以免创建文件）
+    let proposals = read_jsonl_values(&root.join("proposals").join("proposals.jsonl"));
+
+    let improvements = build_improvements(
+        &top,
+        &guardrail_evidence,
+        direct_evidence.as_deref(),
+        malformed_evidence.as_deref(),
+        &proposals,
+    );
+    let disclosure = build_disclosure(&kpi, idea_logged, task_ends, &proposals);
+
+    Ok(AuditReport {
+        root: root.to_string_lossy().into_owned(),
+        generated_at: Utc::now().to_rfc3339(),
+        events_total: events.len(),
+        proposals_total: proposals.len(),
+        kpi,
+        top_friction: top,
+        improvements,
+        disclosure,
+    })
+}
+
+fn read_jsonl_values(path: &Path) -> Vec<Value> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .collect(),
+        Err(_) => vec![],
+    }
+}
+
+/// 从 `feasible_path` 提取括号内错误码（Qoder 适配器的固定格式）。
+fn extract_code(feasible: &str) -> String {
+    const OPEN: char = '（';
+    const CLOSE: char = '）';
+    match (feasible.find(OPEN), feasible.find(CLOSE)) {
+        (Some(a), Some(b)) if b > a + OPEN.len_utf8() => {
+            feasible[a + OPEN.len_utf8()..b].to_string()
+        }
+        _ => "unspecified".to_string(),
+    }
+}
+
+fn parse_kv_u64(text: &str, key: &str) -> u64 {
+    text.split_whitespace()
+        .find_map(|w| w.strip_prefix(key))
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn build_improvements(
+    top: &[TopFrictionItem],
+    guardrail: &[(String, u64)],
+    direct_evidence: Option<&str>,
+    malformed_evidence: Option<&str>,
+    proposals: &[Value],
+) -> Vec<ImprovementDelta> {
+    let mut out = Vec::new();
+    for item in top {
+        out.push(ImprovementDelta {
+            problem: format!(
+                "工具 `{}` 高频失败 [{}]（{} 次）",
+                item.tool_name, item.error_code, item.count
+            ),
+            action:
+                "friction.detected 回流摩擦账本，作为 SelfModel 能力缺口与确定性替代能力的沉淀输入"
+                    .into(),
+            evidence_id: item.sample_event_ids.first().cloned().unwrap_or_default(),
+            before_metric: PENDING_BASELINE.into(),
+            after_metric: format!("{} 次失败全部显式留痕（可回溯事件 id）", item.count),
+            benefit: "失败不再被静默吞掉，成为能力沉淀的一等输入".into(),
+        });
+    }
+    for (eid, chars) in guardrail {
+        out.push(ImprovementDelta {
+            problem: format!("大产物（{chars} 字符）威胁撑爆上下文窗口"),
+            action: "guardrail_response 强制落盘 + 内联瘦身（≤500 字符阈值）+ step.observe 审计"
+                .into(),
+            evidence_id: eid.clone(),
+            before_metric: format!("{chars} 字符需内联"),
+            after_metric: "≤500 字符（护栏阈值保证）+ 盘上 sha256 可复算原文".into(),
+            benefit: "上下文只留指针与摘要，原文按需切片取回".into(),
+        });
+    }
+    if let Some(eid) = direct_evidence {
+        out.push(ImprovementDelta {
+            problem: "算式/哈希/时间差类确定性输入若走 LLM 需整轮模型调用".into(),
+            action: "H.6 零 token 直通截胡（direct_matcher 唯一命中即本地执行）".into(),
+            evidence_id: eid.to_string(),
+            before_metric: PENDING_BASELINE.into(),
+            after_metric: "0 api_calls（trace 实测）".into(),
+            benefit: "确定性任务零模型开销、逐字节可复算".into(),
+        });
+    }
+    if let Some(eid) = malformed_evidence {
+        out.push(ImprovementDelta {
+            problem: "外部畸形/不可解析输出混入数据流".into(),
+            action: "wrap_invalid_envelope 显式 mismatch(INVALID_ENVELOPE) 留痕，绝不静默丢弃"
+                .into(),
+            evidence_id: eid.to_string(),
+            before_metric: PENDING_BASELINE.into(),
+            after_metric: "畸形行 100% 计数并入简报".into(),
+            benefit: "数据质量问题可审计、可追责".into(),
+        });
+    }
+    for rec in proposals {
+        let p = rec.get("proposal").unwrap_or(rec);
+        let pid = p
+            .get("proposal_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if pid.is_empty() {
+            continue;
+        }
+        let summary = p
+            .pointer("/evidence/summary")
+            .and_then(Value::as_str)
+            .unwrap_or("(无摘要)");
+        let decided = p.pointer("/approval/decision").and_then(Value::as_str);
+        out.push(ImprovementDelta {
+            problem: format!("模型草案待拍板：{summary}"),
+            action: "H.5 提案不可变落库并进入人工审批流（一提案一裁决）".into(),
+            evidence_id: pid,
+            before_metric: PENDING_BASELINE.into(),
+            after_metric: decided
+                .map(|d| format!("已裁决: {d}"))
+                .unwrap_or_else(|| "待人工裁决".into()),
+            benefit: "高风险变更必经人类拍板，全程可回滚可审计".into(),
+        });
+    }
+    out
+}
+
+fn build_disclosure(
+    kpi: &OverviewKpi,
+    idea_logged: usize,
+    task_ends: usize,
+    proposals: &[Value],
+) -> Disclosure {
+    let mut d = Disclosure::default();
+    d.measured.push(format!(
+        "工具闭环计数（ok/error/blocked/mismatch）、摩擦计数、护栏事件、artifacts 文件数与字节、direct 计数：直接来自 trace.jsonl 事件与盘上文件（{} 条事件实扫）",
+        kpi.tool_ok + kpi.tool_error + kpi.tool_blocked + kpi.tool_mismatch + kpi.friction_total
+    ));
+    if idea_logged > 0 {
+        d.measured.push(format!(
+            "api_tokens_sum={}：Σ idea.logged 的 tokens_used（后端实回传，{idea_logged} 条）",
+            kpi.api_tokens_sum.unwrap_or(0)
+        ));
+    }
+    if !proposals.is_empty() {
+        d.measured.push(format!(
+            "proposals_total={}：提案账本逐行实数",
+            proposals.len()
+        ));
+    }
+    if task_ends > 0 {
+        d.estimated.push(format!(
+            "estimated_tokens_sum={}：Σ task.end 的 tokens_est，为**叠加口径**（编译估算+后端实耗），含估算成分，不与 api_tokens_sum 混加",
+            kpi.estimated_tokens_sum.unwrap_or(0)
+        ));
+    }
+    d.reference_only.push(
+        "credits_reference：Qoder credits 仅平台侧计量，本报告不将其并入任何 token 合计；当前 trace 不持久化该数据源".into(),
+    );
+    d.unknown.push(
+        "token_unknown_ratio / credits_reference：Qoder 适配器的 usage 盲区统计只在 ingest-qoder CLI 简报输出、不落 trace——本目录账本无此数据源，显式标 unknown（重跑 ingest-qoder 可得）".into(),
+    );
+    if kpi.direct_ratio.is_none() {
+        d.unknown
+            .push("direct_ratio：工具闭环总数为 0，占比无定义（不以 0 冒充）".into());
+    }
+    d.unknown.push(format!(
+        "所有 before_metric={} 的对比项：无改动前基线，绝不编造提升百分比",
+        PENDING_BASELINE
+    ));
+    d
+}
+
+// ---------------------------------------------------------------------------
+// 渲染器
+// ---------------------------------------------------------------------------
+
+pub fn render_json(report: &AuditReport) -> String {
+    serde_json::to_string_pretty(report)
+        .unwrap_or_else(|e| format!("{{\"render_error\": \"{e}\"}}"))
+}
+
+pub fn render_md(report: &AuditReport) -> String {
+    let k = &report.kpi;
+    let mut out = String::new();
+    out.push_str(&format!(
+        "# 年轮审计对比面板\n\n> root: `{}`｜生成于 {}｜事件 {} 条｜提案 {} 条\n\n",
+        report.root, report.generated_at, report.events_total, report.proposals_total
+    ));
+    out.push_str("## 总览 KPI\n\n| 指标 | 值 |\n|---|---|\n");
+    out.push_str(&format!(
+        "| 工具闭环 | ok={} error={} blocked={} mismatch={} |\n",
+        k.tool_ok, k.tool_error, k.tool_blocked, k.tool_mismatch
+    ));
+    out.push_str(&format!("| 摩擦事件 | {} |\n", k.friction_total));
+    out.push_str(&format!(
+        "| 护栏落盘 | 审计事件 {} 个｜artifacts {} 文件 / {} 字节 |\n",
+        k.guardrail_events, k.artifact_files, k.artifact_bytes
+    ));
+    out.push_str(&format!(
+        "| direct 零 token 直通 | {} 次（占比 {}）|\n",
+        k.direct_count,
+        ratio_str(k.direct_ratio)
+    ));
+    out.push_str(&format!(
+        "| Token 口径（严格分列） | 实耗 api_tokens={}｜估算(叠加口径)={}｜unknown 占比={}｜credits 参考={} |\n",
+        opt_u64(k.api_tokens_sum),
+        opt_u64(k.estimated_tokens_sum),
+        ratio_str(k.token_unknown_ratio),
+        k.credits_reference
+            .map(|c| format!("{c:.2}"))
+            .unwrap_or_else(|| "无数据源".into()),
+    ));
+    out.push_str("\n## Top 摩擦榜（tool × error_code）\n\n");
+    if report.top_friction.is_empty() {
+        out.push_str("（无摩擦事件）\n");
+    } else {
+        out.push_str("| 工具 | 错误码 | 次数 | 占比 | 样本事件 |\n|---|---|---|---|---|\n");
+        for it in &report.top_friction {
+            out.push_str(&format!(
+                "| {} | {} | {} | {:.1}% | {} |\n",
+                it.tool_name,
+                it.error_code,
+                it.count,
+                it.share * 100.0,
+                it.sample_event_ids.join(", ")
+            ));
+        }
+    }
+    out.push_str("\n## 问题 → 改进 → 好处\n\n");
+    if report.improvements.is_empty() {
+        out.push_str("（本目录账本暂无可派生的改进记录）\n");
+    } else {
+        out.push_str(
+            "| 问题 | 改进动作 | 证据 | before | after | 好处 |\n|---|---|---|---|---|---|\n",
+        );
+        for im in &report.improvements {
+            out.push_str(&format!(
+                "| {} | {} | `{}` | {} | {} | {} |\n",
+                cell(&im.problem),
+                cell(&im.action),
+                im.evidence_id,
+                cell(&im.before_metric),
+                cell(&im.after_metric),
+                cell(&im.benefit)
+            ));
+        }
+    }
+    out.push_str("\n## 诚实声明\n\n");
+    for (label, items) in [
+        ("实测", &report.disclosure.measured),
+        ("估算", &report.disclosure.estimated),
+        ("仅参考", &report.disclosure.reference_only),
+        ("unknown/无数据源", &report.disclosure.unknown),
+    ] {
+        out.push_str(&format!("- **{label}**：\n"));
+        for i in items {
+            out.push_str(&format!("  - {i}\n"));
+        }
+    }
+    out
+}
+
+fn cell(text: &str) -> String {
+    text.replace('|', "\\|").replace('\n', " ")
+}
+
+fn ratio_str(r: Option<f64>) -> String {
+    r.map(|v| format!("{:.1}%", v * 100.0))
+        .unwrap_or_else(|| "无定义".into())
+}
+
+fn opt_u64(v: Option<u64>) -> String {
+    v.map(|n| n.to_string())
+        .unwrap_or_else(|| "无数据源".into())
+}
+
+/// 单文件静态 HTML 面板：内联极简 CSS、卡片 KPI、条形占比、对比表格；零 CDN/JS。
+pub fn render_html(report: &AuditReport) -> String {
+    let k = &report.kpi;
+    let closures = k.tool_ok + k.tool_error + k.tool_blocked + k.tool_mismatch;
+    let bar = |n: usize, color: &str| -> String {
+        let pct = if closures > 0 {
+            n as f64 / closures as f64 * 100.0
+        } else {
+            0.0
+        };
+        format!(
+            "<div class=\"bar\"><div class=\"fill\" style=\"width:{pct:.1}%;background:{color}\"></div><span>{n}（{pct:.1}%）</span></div>"
+        )
+    };
+    let mut friction_rows = String::new();
+    for it in &report.top_friction {
+        friction_rows.push_str(&format!(
+            "<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td><div class=\"bar\"><div class=\"fill\" style=\"width:{:.1}%\"></div><span>{:.1}%</span></div></td><td class=\"ev\">{}</td></tr>",
+            esc(&it.tool_name),
+            esc(&it.error_code),
+            it.count,
+            it.share * 100.0,
+            it.share * 100.0,
+            esc(&it.sample_event_ids.join(", "))
+        ));
+    }
+    if friction_rows.is_empty() {
+        friction_rows = "<tr><td colspan=\"5\">（无摩擦事件）</td></tr>".into();
+    }
+    let mut delta_rows = String::new();
+    for im in &report.improvements {
+        delta_rows.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td class=\"ev\"><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            esc(&im.problem),
+            esc(&im.action),
+            esc(&im.evidence_id),
+            esc(&im.before_metric),
+            esc(&im.after_metric),
+            esc(&im.benefit)
+        ));
+    }
+    if delta_rows.is_empty() {
+        delta_rows = "<tr><td colspan=\"6\">（本目录账本暂无可派生的改进记录）</td></tr>".into();
+    }
+    let disclosure_block = |title: &str, items: &[String]| -> String {
+        let lis: String = items
+            .iter()
+            .map(|i| format!("<li>{}</li>", esc(i)))
+            .collect();
+        format!("<div class=\"card\"><h3>{title}</h3><ul>{lis}</ul></div>")
+    };
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"zh\">\n<head>\n<meta charset=\"utf-8\">\n<title>年轮审计对比面板</title>\n<style>\nbody{{font-family:system-ui,sans-serif;margin:24px;background:#fafafa;color:#222}}\nh1{{font-size:22px}}h2{{font-size:17px;margin-top:28px;border-left:4px solid #4a7;padding-left:8px}}\n.cards{{display:flex;flex-wrap:wrap;gap:12px}}.card{{background:#fff;border:1px solid #ddd;border-radius:8px;padding:12px 16px;min-width:180px;box-shadow:0 1px 2px rgba(0,0,0,.05)}}\n.card .num{{font-size:26px;font-weight:700}}.card .lbl{{color:#666;font-size:12px}}\n.card h3{{font-size:13px;margin:0 0 6px}}.card ul{{margin:0;padding-left:18px;font-size:12px;color:#444}}\n.bar{{position:relative;background:#eee;border-radius:4px;height:18px;min-width:140px}}\n.bar .fill{{height:100%;border-radius:4px}}.bar span{{position:absolute;left:6px;top:0;font-size:11px;line-height:18px}}\ntable{{border-collapse:collapse;width:100%;background:#fff;font-size:13px}}\nth,td{{border:1px solid #ddd;padding:6px 8px;text-align:left;vertical-align:top}}th{{background:#f0f0f0}}\n.ev{{font-family:monospace;font-size:11px;color:#555;word-break:break-all}}\ncode{{background:#f4f4f4;padding:1px 4px;border-radius:3px;font-size:12px}}\n.meta{{color:#666;font-size:12px}}\n</style>\n</head>\n<body>\n<h1>年轮审计对比面板</h1>\n<p class=\"meta\">root: <code>{root}</code>｜生成于 {ts}｜事件 {evs} 条｜提案 {props} 条｜<b>只读派生，未改动任何账本</b></p>\n<h2>总览 KPI</h2>\n<div class=\"cards\">\n<div class=\"card\"><div class=\"num\">{ok}</div><div class=\"lbl\">工具闭环 ok</div>{bar_ok}</div>\n<div class=\"card\"><div class=\"num\">{err}</div><div class=\"lbl\">error</div>{bar_err}</div>\n<div class=\"card\"><div class=\"num\">{blk}</div><div class=\"lbl\">blocked（闸门拦截）</div>{bar_blk}</div>\n<div class=\"card\"><div class=\"num\">{mis}</div><div class=\"lbl\">mismatch（畸形）</div>{bar_mis}</div>\n<div class=\"card\"><div class=\"num\">{fr}</div><div class=\"lbl\">摩擦事件</div></div>\n<div class=\"card\"><div class=\"num\">{gr}</div><div class=\"lbl\">护栏落盘审计</div></div>\n<div class=\"card\"><div class=\"num\">{af}</div><div class=\"lbl\">artifacts 文件（{ab} 字节）</div></div>\n<div class=\"card\"><div class=\"num\">{dr}</div><div class=\"lbl\">direct 零 token 直通占比</div></div>\n</div>\n<h2>Token 口径（严格分列，绝不混加）</h2>\n<table><tr><th>口径</th><th>值</th><th>说明</th></tr>\n<tr><td>实耗 api_tokens</td><td>{api}</td><td>Σ idea.logged tokens_used（后端实回传）</td></tr>\n<tr><td>估算（叠加口径）</td><td>{est}</td><td>Σ task.end tokens_est = 编译估算 + 实耗，含估算成分</td></tr>\n<tr><td>token_source=unknown 占比</td><td>{unk}</td><td>trace 不持久化 usage 盲区统计（重跑 ingest-qoder 可得）</td></tr>\n<tr><td>credits 参考</td><td>{cred}</td><td>仅平台侧计量参考，不并入任何合计</td></tr></table>\n<h2>Top 摩擦榜（tool × error_code）</h2>\n<table><tr><th>工具</th><th>错误码</th><th>次数</th><th>占比</th><th>样本事件</th></tr>{friction_rows}</table>\n<h2>问题 → 改进 → 好处</h2>\n<table><tr><th>发现了什么问题</th><th>做了什么改进</th><th>证据 id</th><th>before</th><th>after</th><th>好处</th></tr>{delta_rows}</table>\n<h2>诚实声明</h2>\n<div class=\"cards\">{d_measured}{d_estimated}{d_reference}{d_unknown}</div>\n</body>\n</html>\n",
+        root = esc(&report.root),
+        ts = esc(&report.generated_at),
+        evs = report.events_total,
+        props = report.proposals_total,
+        ok = k.tool_ok,
+        err = k.tool_error,
+        blk = k.tool_blocked,
+        mis = k.tool_mismatch,
+        bar_ok = bar(k.tool_ok, "#4a7"),
+        bar_err = bar(k.tool_error, "#c55"),
+        bar_blk = bar(k.tool_blocked, "#c90"),
+        bar_mis = bar(k.tool_mismatch, "#888"),
+        fr = k.friction_total,
+        gr = k.guardrail_events,
+        af = k.artifact_files,
+        ab = k.artifact_bytes,
+        dr = ratio_str(k.direct_ratio),
+        api = esc(&opt_u64(k.api_tokens_sum)),
+        est = esc(&opt_u64(k.estimated_tokens_sum)),
+        unk = esc(&ratio_str(k.token_unknown_ratio)),
+        cred = esc(
+            &k.credits_reference
+                .map(|c| format!("{c:.2}"))
+                .unwrap_or_else(|| "无数据源".into())
+        ),
+        friction_rows = friction_rows,
+        delta_rows = delta_rows,
+        d_measured = disclosure_block("实测", &report.disclosure.measured),
+        d_estimated = disclosure_block("估算", &report.disclosure.estimated),
+        d_reference = disclosure_block("仅参考", &report.disclosure.reference_only),
+        d_unknown = disclosure_block("unknown / 无数据源", &report.disclosure.unknown),
+    )
+}
+
+/// HTML 转义（防 XSS / 标签破坏）：事件文本与路径全部经此函数。
+pub fn esc(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// 供 CLI 使用的失败包装（IO → StoreError）。
+pub fn write_output(path: &Path, content: &str) -> std::result::Result<(), StoreError> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(StoreError::Io)?;
+    }
+    std::fs::write(path, content).map_err(StoreError::Io)
+}

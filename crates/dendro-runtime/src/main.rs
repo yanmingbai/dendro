@@ -6,6 +6,7 @@
 //! dendro-runtime run --input "<task>" [--root <dir>] [--max-input-tokens <n>] [--top-k <k>]
 //!                    [--dry-run] [--live] [--max-tokens <n>] [--max-calls <n>] [--envelope]
 //! dendro-runtime ingest-qoder --root <dir> --input <path/to/session.jsonl> [--dry-run]
+//! dendro-runtime report --root <dir> [--format json|md|html] [--output <path>]
 //! dendro-runtime demo-loop [--root <dir>]
 //! dendro-runtime tools-import --root <dir> --input <path|->
 //! dendro-runtime ingest-friction --root <dir> --input <path|-> ...
@@ -31,6 +32,7 @@ fn main() -> ExitCode {
         Some("probe") => probe_cmd(&args[1..]),
         Some("run") => run_cmd(&args[1..]),
         Some("ingest-qoder") => ingest_qoder_cmd(&args[1..]),
+        Some("report") => report_cmd(&args[1..]),
         Some("demo-loop") => demo_cmd(&args[1..]),
         Some("tools-import") => tools_import_cmd(&args[1..]),
         Some("self-model") => self_model_cmd(&args[1..]),
@@ -38,7 +40,7 @@ fn main() -> ExitCode {
         Some("review") => review_cmd(&args[1..]),
         _ => {
             eprintln!(
-                "用法:\n  dendro-runtime probe --root <dir> --fact <id> [--allow-cmd <prog>]... [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]\n  dendro-runtime run --input \"<task>\" [--root <dir>] [--max-input-tokens <n>] [--top-k <k>] [--dry-run] [--live] [--max-tokens <n>] [--max-calls <n>] [--envelope]\n  dendro-runtime ingest-qoder --root <dir> --input <path/to/session.jsonl> [--dry-run]\n  dendro-runtime demo-loop [--root <dir>]\n  dendro-runtime tools-import --root <dir> --input <path|->\n  dendro-runtime self-model --root <dir> --window <label>\n  dendro-runtime ingest-friction --root <dir> --input <path|-> [--limit <n>] [--backend mock|dashscope] [--token-budget <n>] [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]\n  dendro-runtime review --root <dir> [--auto-decision approve|reject] [--reviewer <name>]"
+                "用法:\n  dendro-runtime probe --root <dir> --fact <id> [--allow-cmd <prog>]... [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]\n  dendro-runtime run --input \"<task>\" [--root <dir>] [--max-input-tokens <n>] [--top-k <k>] [--dry-run] [--live] [--max-tokens <n>] [--max-calls <n>] [--envelope]\n  dendro-runtime ingest-qoder --root <dir> --input <path/to/session.jsonl> [--dry-run]\n  dendro-runtime report --root <dir> [--format json|md|html] [--output <path>]\n  dendro-runtime demo-loop [--root <dir>]\n  dendro-runtime tools-import --root <dir> --input <path|->\n  dendro-runtime self-model --root <dir> --window <label>\n  dendro-runtime ingest-friction --root <dir> --input <path|-> [--limit <n>] [--backend mock|dashscope] [--token-budget <n>] [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]\n  dendro-runtime review --root <dir> [--auto-decision approve|reject] [--reviewer <name>]"
             );
             ExitCode::from(2)
         }
@@ -361,6 +363,43 @@ fn ingest_qoder_cmd(args: &[String]) -> ExitCode {
     );
     if !dry_run {
         println!("trace: {}", ingestor.trace_path().display());
+    }
+    ExitCode::SUCCESS
+}
+
+fn report_cmd(args: &[String]) -> ExitCode {
+    let Some(root) = parse_flag(args, "--root") else {
+        eprintln!("缺少 --root <dir>");
+        return ExitCode::from(2);
+    };
+    let format = parse_flag(args, "--format").unwrap_or_else(|| "md".into());
+    let root_path = PathBuf::from(&root);
+    let report = match dendro_runtime::build_report(&root_path, 10) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("构建报表失败: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let content = match format.as_str() {
+        "json" => dendro_runtime::render_json(&report),
+        "md" => dendro_runtime::render_md(&report),
+        "html" => dendro_runtime::render_html(&report),
+        other => {
+            eprintln!("未知 --format {other}（可选 json / md / html）");
+            return ExitCode::from(2);
+        }
+    };
+    match parse_flag(args, "--output") {
+        Some(out) => {
+            // 只写报告文件，绝不触碰 <root> 内账本
+            if let Err(e) = dendro_runtime::write_output(std::path::Path::new(&out), &content) {
+                eprintln!("写入 {out} 失败: {e}");
+                return ExitCode::from(2);
+            }
+            println!("报表已写入: {out}（format={format}，只读派生，未改动 {root} 内任何账本）");
+        }
+        None => println!("{content}"),
     }
     ExitCode::SUCCESS
 }
