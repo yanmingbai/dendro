@@ -147,7 +147,14 @@ fn successful_tool_translates_to_ok_envelope_and_step_act() {
     .iter()
     .enumerate()
     {
-        for tr in translate_line(i + 1, line, &mut pending, &mut usage) {
+        for tr in translate_line(
+            i + 1,
+            "testfile0000",
+            "deadbeef",
+            line,
+            &mut pending,
+            &mut usage,
+        ) {
             if let dendro_runtime::LineTranslation::Tool {
                 envelope, step_act, ..
             } = tr
@@ -244,7 +251,14 @@ fn failures_land_in_error_trace_and_friction_ledger() {
         .lines()
         .enumerate()
     {
-        for tr in translate_line(i + 1, line, &mut pending, &mut usage) {
+        for tr in translate_line(
+            i + 1,
+            "testfile0000",
+            "deadbeef",
+            line,
+            &mut pending,
+            &mut usage,
+        ) {
             if let dendro_runtime::LineTranslation::Tool {
                 envelope, friction, ..
             } = tr
@@ -294,7 +308,14 @@ fn malformed_lines_become_mismatch_never_dropped() {
     // 信封层：Mismatch + INVALID_ENVELOPE
     let mut pending = BTreeMap::new();
     let mut usage = UsageState::default();
-    let trs = translate_line(1, "这不是 JSON {{{", &mut pending, &mut usage);
+    let trs = translate_line(
+        1,
+        "testfile0000",
+        "deadbeef",
+        "这不是 JSON {{{",
+        &mut pending,
+        &mut usage,
+    );
     match &trs[0] {
         dendro_runtime::LineTranslation::Malformed { envelope, .. } => {
             assert_eq!(envelope.status, EnvelopeStatus::Mismatch);
@@ -330,6 +351,8 @@ fn dry_run_writes_nothing_and_unmatched_tools_are_counted() {
     let mut usage = UsageState::default();
     let trs = translate_line(
         1,
+        "testfile0000",
+        "deadbeef",
         &user_result_line("tu-y", json!("hi"), false, json!({ "exitCode": 0 })),
         &mut pending,
         &mut usage,
@@ -351,4 +374,124 @@ fn dry_run_writes_nothing_and_unmatched_tools_are_counted() {
         Some(1.0),
         "dry-run 会话含 1 条全 0 usage → 占比 100%"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 5) 真增量幂等（v2.19）：重跑零增长，追加行只入新事件
+// ---------------------------------------------------------------------------
+
+fn trace_len(path: &std::path::Path) -> usize {
+    TraceStore::open(path).unwrap().len()
+}
+
+#[test]
+fn rerun_is_idempotent_and_appended_lines_ingest_only_once() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let session = write_session(
+        root,
+        &[
+            assistant_line("tu-1", "Bash"),
+            user_result_line("tu-1", json!("27"), false, json!({ "exitCode": 0 })),
+            assistant_line("tu-2", "Edit"),
+            user_result_line(
+                "tu-2",
+                json!("error: old_string not found"),
+                true,
+                json!({ "success": false }),
+            ),
+        ],
+    );
+
+    // 第一次：全量入库
+    let mut ing = QoderIngestor::open(root).unwrap();
+    let s1 = ing.ingest_file(&session, false).unwrap();
+    assert_eq!(s1.skipped_duplicates, 0);
+    assert!(!s1.rewound);
+    assert_eq!(s1.tool_ok, 1);
+    assert_eq!(s1.tool_error, 1);
+    let len1 = trace_len(ing.trace_path());
+    assert_eq!(len1, 3, "ok→step.act；error→error+friction");
+    let friction1 = friction_types(ing.trace_path()).len();
+    assert_eq!(friction1, 1);
+    // 状态文件已落，且 dry-run 不动它
+    assert!(root.join("qoder_ingest_state.json").exists());
+
+    // 第二次：同一文件重跑 → 游标快路径全部跳过，trace 与摩擦零增长
+    let s2 = ing.ingest_file(&session, false).unwrap();
+    assert_eq!(s2.skipped_duplicates, 4, "4 行全部命中已入库游标");
+    assert!(!s2.rewound);
+    assert_eq!(trace_len(ing.trace_path()), len1, "trace 零增长");
+    assert_eq!(
+        friction_types(ing.trace_path()).len(),
+        friction1,
+        "摩擦不重复计入"
+    );
+
+    // 追加 2 行（1 对工具闭环，含 1 条报错）→ 只入新增行对应事件
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&session)
+            .unwrap();
+        writeln!(f, "{}", assistant_line("tu-3", "Bash")).unwrap();
+        writeln!(
+            f,
+            "{}",
+            user_result_line("tu-3", json!("error: boom"), true, json!({ "exitCode": 2 }))
+        )
+        .unwrap();
+    }
+    let s3 = ing.ingest_file(&session, false).unwrap();
+    assert_eq!(s3.skipped_duplicates, 4, "旧 4 行跳过");
+    assert_eq!(s3.lines_total, 6);
+    assert_eq!(s3.tool_error, 1, "只翻译新增行");
+    // 新增事件 = error + friction 各 1（assistant 行无事件）
+    assert_eq!(trace_len(ing.trace_path()), len1 + 2);
+    assert_eq!(friction_types(ing.trace_path()).len(), friction1 + 1);
+    assert_eq!(s3.friction_by_type.get("manual_workaround"), Some(&1));
+}
+
+// ---------------------------------------------------------------------------
+// 6) 文件截断/重写防漏：显式回退全量重扫，不卡死在旧行号、不静默丢数据
+// ---------------------------------------------------------------------------
+
+#[test]
+fn truncated_or_rewritten_file_rewinds_explicitly() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let session = write_session(
+        root,
+        &[
+            assistant_line("tu-1", "Bash"),
+            user_result_line("tu-1", json!("27"), false, json!({ "exitCode": 0 })),
+            assistant_line("tu-2", "Read"),
+            user_result_line("tu-2", json!("x"), false, json!({ "exitCode": 0 })),
+        ],
+    );
+    let mut ing = QoderIngestor::open(root).unwrap();
+    ing.ingest_file(&session, false).unwrap();
+    let len1 = trace_len(ing.trace_path());
+
+    // 同名文件被替换为更短且内容不同的新文件（模拟会话压缩/重写）
+    write_session(
+        root,
+        &[
+            assistant_line("tu-9", "Grep"),
+            user_result_line("tu-9", json!("hits"), false, json!({ "exitCode": 0 })),
+        ],
+    );
+    let s2 = ing.ingest_file(&session, false).unwrap();
+    assert!(s2.rewound, "首行指纹不符必须显式回退，不静默");
+    assert_eq!(s2.lines_total, 2);
+    // 新内容按新指纹入库（不卡死在旧行号 4）：+1 事件（result 行 step.act，assistant 行无事件）
+    assert_eq!(trace_len(ing.trace_path()), len1 + 1);
+    assert_eq!(s2.tool_ok, 1, "assistant 行 Ignored，result 行 ok=1");
+
+    // 重跑替换后的文件 → 游标恢复快路径，零增长
+    let s3 = ing.ingest_file(&session, false).unwrap();
+    assert!(!s3.rewound);
+    assert_eq!(s3.skipped_duplicates, 2);
+    assert_eq!(trace_len(ing.trace_path()), len1 + 1, "零增长");
 }

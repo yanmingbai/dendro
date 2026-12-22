@@ -93,6 +93,10 @@ pub struct QoderIngestStats {
     pub artifacts_spilled: usize,
     /// 未配对即文件结束的 tool_use 数（悬空调用，显式计数不静默）。
     pub pending_unmatched: usize,
+    /// 本次运行跳过的已入库行数（游标快路径 + 确定性 event_id 命中去重，v2.19 真增量）。
+    pub skipped_duplicates: usize,
+    /// 检测到源文件被截断/重写 → 显式回退全量重扫（靠 event_id 去重，不静默丢数据）。
+    pub rewound: bool,
 }
 
 impl QoderIngestStats {
@@ -158,12 +162,20 @@ fn classify_failure(
 }
 
 /// 单行翻译（纯函数：不写盘、不留痕；`pending`/`usage` 为单遍扫描的跨行状态）。
+///
+/// `file_id` = 源文件规范化路径 sha256 前 12 位（避免绝对路径泄漏）；
+/// `line_sha8` = 该行内容 sha256 前 8 位。二者与 `line_no` 组成幂等指纹
+/// `(source_file_id, line_no, line_sha256)`，request_id / event_id 全部确定性派生自此，
+/// 同一行重跑标识稳定（v2.19 真增量去重的根基）。
 pub fn translate_line(
     line_no: usize,
+    file_id: &str,
+    line_sha8: &str,
     raw: &str,
     pending: &mut BTreeMap<String, PendingToolUse>,
     usage: &mut UsageState,
 ) -> Vec<LineTranslation> {
+    let request_id = format!("qdr-{file_id}-l{line_no}-{line_sha8}");
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return vec![LineTranslation::Ignored];
@@ -173,7 +185,7 @@ pub fn translate_line(
         Err(_) => {
             // 畸形行：统一无信封拦截（超长原文由调用方决定落盘目录）
             let (clean, _) = sanitize(&truncate_chars_local(trimmed, 500));
-            let mut env = wrap_invalid_envelope(&format!("qoder-line-{line_no}"), &clean, None);
+            let mut env = wrap_invalid_envelope(&request_id, &clean, None);
             env.data["source"] = Value::String("qoder".into());
             env.data["line"] = Value::from(line_no);
             return vec![LineTranslation::Malformed {
@@ -260,6 +272,7 @@ pub fn translate_line(
                     });
                     out.push(translate_tool_result(
                         line_no,
+                        &request_id,
                         &tool,
                         item,
                         tur,
@@ -278,6 +291,7 @@ pub fn translate_line(
 
 fn translate_tool_result(
     line_no: usize,
+    request_id: &str,
     tool: &PendingToolUse,
     result_item: &Value,
     tool_use_result: Option<&Value>,
@@ -298,7 +312,6 @@ fn translate_tool_result(
         .and_then(Value::as_bool)
         == Some(false);
 
-    let request_id = format!("qoder-line-{line_no}-{}", tool.tool_use_id);
     let result_sha = sha256_hex(&text);
     let estimated_local = estimate_tokens(&text) as u64;
     let token_source = if token_unknown { "unknown" } else { "usage" };
@@ -320,7 +333,7 @@ fn translate_tool_result(
     let failed = is_error || interrupted || success_false || exit_code.is_some_and(|c| c != 0);
     if !failed {
         let mut env = ResponseEnvelope::new(
-            &request_id,
+            request_id,
             EnvelopeStatus::Ok,
             &format!(
                 "qoder 工具 {} 执行成功（{} 字符输出）",
@@ -367,7 +380,7 @@ fn translate_tool_result(
         EnvelopeStatus::Error
     };
     let mut env = ResponseEnvelope::new(
-        &request_id,
+        request_id,
         status,
         &format!("qoder 工具 {} 失败 [{code}]", tool.name),
     );
@@ -404,7 +417,76 @@ fn truncate_chars_local(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// 摄入器：单遍扫描 + 留痕（`<root>/trace.jsonl`，source=`qoder-audit`）+ 护栏落盘。
+/// 幂等指纹持久化版本。
+fn state_version() -> u32 {
+    1
+}
+
+/// 单文件摄入游标（`<root>/qoder_ingest_state.json`，docs/03 v2.19）。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FileCursor {
+    /// 仅文件名（不含目录，避免绝对路径泄漏）。
+    pub file_name: String,
+    pub last_line_no: usize,
+    pub last_line_sha256: String,
+    pub first_line_sha256: String,
+    pub lines_ingested: u64,
+}
+
+/// 已处理文件的游标集合；键 = `source_file_id`。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct QoderIngestState {
+    #[serde(default = "state_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub files: BTreeMap<String, FileCursor>,
+}
+
+impl Default for QoderIngestState {
+    fn default() -> Self {
+        Self {
+            version: state_version(),
+            files: BTreeMap::new(),
+        }
+    }
+}
+
+/// 源文件指纹：规范化路径 sha256 前 12 位（不把绝对路径写进 event_id/状态文件）。
+pub fn source_file_id(path: &Path) -> String {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    sha256_hex(&canon.to_string_lossy())[..12].to_string()
+}
+
+fn load_state(path: &Path) -> QoderIngestState {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn save_state(path: &Path, state: &QoderIngestState) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(StoreError::Io)?;
+    }
+    let raw = serde_json::to_vec_pretty(state).map_err(|e| StoreError::Invalid {
+        what: "QoderIngestState".into(),
+        details: e.to_string(),
+    })?;
+    std::fs::write(path, raw).map_err(StoreError::Io)
+}
+
+/// 确定性 event_id 幂等追加：命中已存在 id（TraceStore Duplicate → Conflict）= 已入库，
+/// 返回 false 而不重复写；其余存储错误如实上抛。
+fn append_idempotent(sink: &mut TraceSink, id: &str, kind: EventKind) -> Result<bool> {
+    match sink.append_with_id(id, kind) {
+        Ok(()) => Ok(true),
+        Err(StoreError::Conflict(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// 摄入器：单遍扫描 + 留痕（`<root>/trace.jsonl`，source=`qoder-audit`）+ 护栏落盘
+/// + **原生幂等增量**（游标快路径 + 确定性 event_id 双层去重，v2.19）。
 pub struct QoderIngestor {
     sink: TraceSink,
     root: std::path::PathBuf,
@@ -422,19 +504,57 @@ impl QoderIngestor {
         self.sink.path()
     }
 
-    /// 摄入整个会话文件；`dry_run=true` 只翻译统计，零写入。
+    /// 摄入整个会话文件（真增量）：
+    /// - 游标校验通过（首行 sha + 边界行 sha + 未变短）→ 只处理新增行，
+    ///   `skipped_duplicates` = 跳过的已入库行数；
+    /// - 文件被截断/重写 → `rewound=true` 显式回退：全量重扫，靠确定性 event_id
+    ///   逐事件去重（重复行计入 `skipped_duplicates`），**不静默丢数据**；
+    /// - `dry_run=true` 只翻译统计，零写入（含状态文件）。
     pub fn ingest_file(&mut self, path: &Path, dry_run: bool) -> Result<QoderIngestStats> {
         let raw = std::fs::read_to_string(path).map_err(StoreError::Io)?;
+        let lines: Vec<&str> = raw.lines().collect();
+        let file_id = source_file_id(path);
+        let first_sha = lines.first().map(|l| sha256_hex(l)).unwrap_or_default();
+        let last_sha = lines.last().map(|l| sha256_hex(l)).unwrap_or_default();
+
+        let mut stats = QoderIngestStats {
+            lines_total: lines.len(),
+            ..Default::default()
+        };
         let mut pending: BTreeMap<String, PendingToolUse> = BTreeMap::new();
         let mut usage = UsageState::default();
-        let mut stats = QoderIngestStats::default();
         let limits = EnvelopeLimits::default();
         let artifact_dir = self.root.join("artifacts");
+        let state_path = self.root.join("qoder_ingest_state.json");
 
-        for (i, line) in raw.lines().enumerate() {
-            stats.lines_total += 1;
-            let line_no = i + 1;
-            for tr in translate_line(line_no, line, &mut pending, &mut usage) {
+        // 游标快路径
+        let mut state = load_state(&state_path);
+        let mut start_idx = 0usize;
+        let mut prev_ingested = 0u64;
+        if let Some(c) = state.files.get(&file_id) {
+            prev_ingested = c.lines_ingested;
+            let prefix_ok = c.first_line_sha256 == first_sha;
+            let boundary_ok = c.last_line_no == 0
+                || (lines.len() >= c.last_line_no
+                    && sha256_hex(lines[c.last_line_no - 1]) == c.last_line_sha256);
+            if prefix_ok && boundary_ok && lines.len() >= c.last_line_no {
+                start_idx = c.last_line_no;
+                stats.skipped_duplicates = c.last_line_no;
+            } else {
+                stats.rewound = true;
+            }
+        }
+
+        for (idx, line) in lines.iter().enumerate() {
+            if idx < start_idx {
+                continue; // 已入库前缀，零重复处理
+            }
+            let line_no = idx + 1;
+            let line_sha = sha256_hex(line);
+            let lsha8 = &line_sha[..8];
+            // event_id 确定性派生自幂等指纹 (file_id, line_no, line_sha256)
+            let id_base = format!("ev-qdr-{file_id}-l{line_no}-{lsha8}");
+            for tr in translate_line(line_no, &file_id, lsha8, line, &mut pending, &mut usage) {
                 match tr {
                     LineTranslation::Ignored => stats.ignored += 1,
                     LineTranslation::Malformed {
@@ -443,17 +563,9 @@ impl QoderIngestor {
                     } => {
                         stats.malformed += 1;
                         if !dry_run {
-                            // 畸形行超长原文落盘（wrap 时未提供目录，这里补落）
-                            if let Ok(spilled) =
-                                guardrail_response(&mut envelope, &limits, &artifact_dir)
-                            {
-                                if spilled {
-                                    stats.artifacts_spilled += 1;
-                                }
-                            }
-                            let _ = self.sink.append(
-                                &envelope.request_id,
-                                "error",
+                            let is_new = append_idempotent(
+                                &mut self.sink,
+                                &format!("{id_base}-0-error"),
                                 EventKind::Error(dendro_proto::ErrorData {
                                     class: error_trace.0,
                                     message: sanitize(&error_trace.1).0,
@@ -462,7 +574,15 @@ impl QoderIngestor {
                                     loss_est_ms: 0,
                                     loss_est_tokens: 0,
                                 }),
-                            );
+                            )?;
+                            if is_new {
+                                // 畸形行超长原文落盘（wrap 时未提供目录，这里补落）
+                                if guardrail_response(&mut envelope, &limits, &artifact_dir)? {
+                                    stats.artifacts_spilled += 1;
+                                }
+                            } else {
+                                stats.skipped_duplicates += 1;
+                            }
                         }
                     }
                     LineTranslation::Tool {
@@ -477,23 +597,20 @@ impl QoderIngestor {
                             _ => stats.tool_error += 1,
                         }
                         if !dry_run {
-                            if let Ok(spilled) =
-                                guardrail_response(&mut envelope, &limits, &artifact_dir)
-                            {
-                                if spilled {
-                                    stats.artifacts_spilled += 1;
-                                }
-                            }
-                            let subject = &envelope.request_id;
+                            let mut any_new = false;
+                            let mut seq = 0u32;
                             if let Some(act) = step_act {
-                                let _ =
-                                    self.sink
-                                        .append(subject, "step.act", EventKind::StepAct(*act));
+                                any_new |= append_idempotent(
+                                    &mut self.sink,
+                                    &format!("{id_base}-{seq}-step.act"),
+                                    EventKind::StepAct(*act),
+                                )?;
+                                seq += 1;
                             }
                             if let Some((class, message)) = error_trace {
-                                let _ = self.sink.append(
-                                    subject,
-                                    "error",
+                                any_new |= append_idempotent(
+                                    &mut self.sink,
+                                    &format!("{id_base}-{seq}-error"),
                                     EventKind::Error(dendro_proto::ErrorData {
                                         class,
                                         message: sanitize(&message).0,
@@ -502,13 +619,10 @@ impl QoderIngestor {
                                         loss_est_ms: 0,
                                         loss_est_tokens: 0,
                                     }),
-                                );
+                                )?;
+                                seq += 1;
                             }
                             if let Some(ft) = friction {
-                                *stats
-                                    .friction_by_type
-                                    .entry(friction_label(ft).to_string())
-                                    .or_insert(0) += 1;
                                 let wanted = envelope.data["tool"]
                                     .as_str()
                                     .unwrap_or("unknown")
@@ -518,9 +632,9 @@ impl QoderIngestor {
                                     .error_code
                                     .clone()
                                     .unwrap_or_else(|| "unknown".into());
-                                let _ = self.sink.append(
-                                    subject,
-                                    "friction.detected",
+                                let is_new = append_idempotent(
+                                    &mut self.sink,
+                                    &format!("{id_base}-{seq}-friction.detected"),
                                     EventKind::FrictionDetected(FrictionDetectedData {
                                         friction_type: ft,
                                         wanted,
@@ -530,9 +644,24 @@ impl QoderIngestor {
                                             "Qoder 会话审计回流（{code}）：为高频失败工具沉淀确定性替代能力"
                                         )),
                                         tier_feasible: None,
-                                        step_id: Some(subject.clone()),
+                                        step_id: Some(envelope.request_id.clone()),
                                     }),
-                                );
+                                )?;
+                                if is_new {
+                                    *stats
+                                        .friction_by_type
+                                        .entry(friction_label(ft).to_string())
+                                        .or_insert(0) += 1;
+                                }
+                                any_new |= is_new;
+                            }
+                            if any_new {
+                                if guardrail_response(&mut envelope, &limits, &artifact_dir)? {
+                                    stats.artifacts_spilled += 1;
+                                }
+                            } else {
+                                // 整行事件全部命中去重（重扫场景）：不重复落盘、不重复计摩擦
+                                stats.skipped_duplicates += 1;
                             }
                         } else if let Some(ft) = friction {
                             *stats
@@ -546,6 +675,23 @@ impl QoderIngestor {
         }
         stats.pending_unmatched = pending.len();
         stats.usage = usage;
+
+        if !dry_run {
+            state.files.insert(
+                file_id,
+                FileCursor {
+                    file_name: path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    last_line_no: lines.len(),
+                    last_line_sha256: last_sha,
+                    first_line_sha256: first_sha,
+                    lines_ingested: prev_ingested + (lines.len() - start_idx) as u64,
+                },
+            );
+            save_state(&state_path, &state)?;
+        }
         Ok(stats)
     }
 }

@@ -339,6 +339,15 @@ fn ingest_qoder_cmd(args: &[String]) -> ExitCode {
         stats.ignored,
         stats.pending_unmatched
     );
+    if stats.rewound {
+        println!(
+            "幂等增量: 检测到源文件被截断/重写 → 已显式回退全量重扫（确定性 event_id 逐事件去重，不静默丢数据）"
+        );
+    }
+    println!(
+        "幂等增量: 跳过已入库 {} 行（游标+指纹去重，skipped_duplicates）",
+        stats.skipped_duplicates
+    );
     if stats.friction_by_type.is_empty() {
         println!("摩擦事件: 无");
     } else {

@@ -10,9 +10,9 @@
 # 纪律:
 #   - 对 Qoder 源 .jsonl 严格只读，绝不修改；不碰 Qoder 任何配置。
 #   - 旁路容错：二进制缺失 / 找不到会话 / 任一步失败 → 清晰提示后 exit 0，绝不卡死提交或开发流。
-#   - 防重复计入：ingest-qoder 目前是全量扫入（无断点去重），本脚本每次运行前只清理
-#     自己产出的审计文件（trace.jsonl 与 artifacts/），以「临时快照重建」保证一次运行
-#     = 一份干净账本；不清理 AUDIT_ROOT 内任何其他内容。
+#   - 防重复计入：ingest-qoder 已具备**原生幂等增量**（游标 + (file_id, line_no, line_sha)
+#     确定性 event_id 双层去重，状态存 $AUDIT_ROOT/qoder_ingest_state.json），本脚本
+#     直接重复调用即可，无需任何快照重建；文件被截断/重写时适配器会显式回退全量重扫。
 #
 # 可选触发方式（仅说明，本脚本不自动安装任何 hook）:
 #   方式 A —— 本地 git post-commit（手动把下面片段追加进 .git/hooks/post-commit 并 chmod +x）:
@@ -56,13 +56,11 @@ if [ -z "$JSONL_FILE" ] || [ ! -f "$JSONL_FILE" ]; then
     exit 0
 fi
 
-# 3) 临时快照重建：只清理本脚本自己产出的审计文件，防同一事件重复计入
+# 3) 审计目录（幂等增量由 ingest-qoder 原生保证，不再做快照重建）
 if ! mkdir -p "$AUDIT_ROOT" 2>/dev/null; then
     echo "[audit_qoder] 无法创建审计目录 $AUDIT_ROOT，跳过" >&2
     exit 0
 fi
-rm -f "$AUDIT_ROOT/trace.jsonl"
-rm -rf "$AUDIT_ROOT/artifacts"
 
 # 4) 摄入（只读源文件）+ 生成 HTML 面板
 if ! "$BIN" ingest-qoder --root "$AUDIT_ROOT" --input "$JSONL_FILE"; then
