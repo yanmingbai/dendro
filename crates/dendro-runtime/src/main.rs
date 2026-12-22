@@ -3,6 +3,8 @@
 //! ```text
 //! dendro-runtime probe --root <dir> --fact <id> [--allow-cmd <prog>]...
 //!                       [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]
+//! dendro-runtime run --input "<task>" [--root <dir>] [--max-input-tokens <n>] [--top-k <k>]
+//!                    [--dry-run] [--live] [--max-tokens <n>] [--max-calls <n>] [--envelope]
 //! dendro-runtime demo-loop [--root <dir>]
 //! dendro-runtime tools-import --root <dir> --input <path|->
 //! dendro-runtime ingest-friction --root <dir> --input <path|-> ...
@@ -26,6 +28,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("probe") => probe_cmd(&args[1..]),
+        Some("run") => run_cmd(&args[1..]),
         Some("demo-loop") => demo_cmd(&args[1..]),
         Some("tools-import") => tools_import_cmd(&args[1..]),
         Some("self-model") => self_model_cmd(&args[1..]),
@@ -33,7 +36,7 @@ fn main() -> ExitCode {
         Some("review") => review_cmd(&args[1..]),
         _ => {
             eprintln!(
-                "用法:\n  dendro-runtime probe --root <dir> --fact <id> [--allow-cmd <prog>]... [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]\n  dendro-runtime demo-loop [--root <dir>]\n  dendro-runtime tools-import --root <dir> --input <path|->\n  dendro-runtime self-model --root <dir> --window <label>\n  dendro-runtime ingest-friction --root <dir> --input <path|-> [--limit <n>] [--backend mock|dashscope] [--token-budget <n>] [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]\n  dendro-runtime review --root <dir> [--auto-decision approve|reject] [--reviewer <name>]"
+                "用法:\n  dendro-runtime probe --root <dir> --fact <id> [--allow-cmd <prog>]... [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]\n  dendro-runtime run --input \"<task>\" [--root <dir>] [--max-input-tokens <n>] [--top-k <k>] [--dry-run] [--live] [--max-tokens <n>] [--max-calls <n>] [--envelope]\n  dendro-runtime demo-loop [--root <dir>]\n  dendro-runtime tools-import --root <dir> --input <path|->\n  dendro-runtime self-model --root <dir> --window <label>\n  dendro-runtime ingest-friction --root <dir> --input <path|-> [--limit <n>] [--backend mock|dashscope] [--token-budget <n>] [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]\n  dendro-runtime review --root <dir> [--auto-decision approve|reject] [--reviewer <name>]"
             );
             ExitCode::from(2)
         }
@@ -127,6 +130,159 @@ fn probe_cmd(args: &[String]) -> ExitCode {
         ProbeVerdict::Passed => ExitCode::SUCCESS,
         ProbeVerdict::Failed { .. } => ExitCode::from(1),
         ProbeVerdict::Error { .. } => ExitCode::from(2),
+    }
+}
+
+fn run_cmd(args: &[String]) -> ExitCode {
+    let Some(input) = parse_flag(args, "--input") else {
+        eprintln!("缺少 --input \"<task>\"");
+        return ExitCode::from(2);
+    };
+    let root: PathBuf = parse_flag(args, "--root")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("dendro-run-{}", std::process::id())));
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let live = args.iter().any(|a| a == "--live");
+
+    let mut opts = dendro_runtime::RunOptions {
+        max_input_tokens: parse_flag(args, "--max-input-tokens")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4096),
+        top_k: parse_flag(args, "--top-k")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8),
+        dry_run,
+        ..Default::default()
+    };
+    // --live 受预算硬上限保护：默认 1 次调用 / 4000 tokens（K3 熔断，不透支）
+    if live {
+        opts.budget.max_calls = parse_flag(args, "--max-calls")
+            .and_then(|v| v.parse().ok())
+            .or(Some(1));
+        opts.budget.max_tokens = parse_flag(args, "--max-tokens")
+            .and_then(|v| v.parse().ok())
+            .or(Some(4000));
+    }
+
+    let mock = dendro_runtime::MockBackend::new("mock", conservative_mock_proposal());
+    let subproc;
+    let backend: &dyn dendro_runtime::ComputeBackend = if live && !dry_run {
+        let script =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/dashscope_backend.py");
+        subproc = dendro_runtime::SubprocessJsonBackend::new(
+            "dashscope",
+            "python3",
+            vec![script.to_string_lossy().into_owned()],
+        )
+        .with_timeout(std::time::Duration::from_secs(90));
+        &subproc
+    } else {
+        &mock
+    };
+
+    // --envelope：输出标准 JSON ResponseEnvelope（H.9 五态信封），不带则保持可读文本摘要
+    if args.iter().any(|a| a == "--envelope") {
+        return match dendro_runtime::run_once_envelope(&root, &input, &opts, backend) {
+            Ok(env) => {
+                let code = match env.status {
+                    dendro_runtime::EnvelopeStatus::Ok
+                    | dendro_runtime::EnvelopeStatus::Truncated => ExitCode::SUCCESS,
+                    dendro_runtime::EnvelopeStatus::Blocked => ExitCode::from(1),
+                    dendro_runtime::EnvelopeStatus::Error
+                    | dendro_runtime::EnvelopeStatus::Mismatch => ExitCode::from(2),
+                };
+                println!("{}", serde_json::to_string_pretty(&env).unwrap_or_default());
+                code
+            }
+            Err(e) => {
+                eprintln!("运行失败: {e}");
+                ExitCode::from(2)
+            }
+        };
+    }
+
+    match dendro_runtime::run_once_cli(&root, &input, &opts, backend) {
+        Ok(outcome) => {
+            println!("路径: {}", outcome.path_label());
+            println!("api_calls: {}", outcome.api_calls());
+            match &outcome {
+                dendro_runtime::RunOutcome::Direct {
+                    tool_id, result, ..
+                } => {
+                    println!("直通工具: {tool_id}（ok={}）", result.ok);
+                    println!("输出: {}", result.output);
+                }
+                dendro_runtime::RunOutcome::Compiled { context, .. } => {
+                    println!("estimated_tokens: {}", context.estimated_tokens);
+                    println!("入选 facts: {:?}", context.included_fact_ids);
+                    println!("入选 tools: {:?}", context.included_tool_ids);
+                    println!("--- prompt_text ---");
+                    println!("{}", context.prompt_text);
+                    println!("--- dropped_report ---");
+                    for e in &context.dropped_report.entries {
+                        println!("  [{}] {} → {}", e.layer, e.id, e.reason.as_str());
+                    }
+                    println!(
+                        "  counts_by_layer = {:?}",
+                        context.dropped_report.counts_by_layer
+                    );
+                }
+                dendro_runtime::RunOutcome::Executed {
+                    tool_id,
+                    result,
+                    estimated_tokens,
+                    ..
+                } => {
+                    println!("estimated_tokens: {estimated_tokens}");
+                    println!("执行工具: {tool_id}（ok={}）", result.ok);
+                    println!("输出: {}", result.output);
+                }
+                dendro_runtime::RunOutcome::Proposed {
+                    proposal_id,
+                    proposal_summary,
+                    estimated_tokens,
+                    ..
+                } => {
+                    println!("estimated_tokens: {estimated_tokens}");
+                    println!(
+                        "proposal_id: {proposal_id}（待审: dendro-runtime review --root {}）",
+                        root.display()
+                    );
+                    println!("摘要: {proposal_summary}");
+                }
+                dendro_runtime::RunOutcome::Rejected {
+                    tool_id, reason, ..
+                } => {
+                    println!("拒绝工具: {}", tool_id.as_deref().unwrap_or("<无>"));
+                    println!("原因: {reason}");
+                }
+                dendro_runtime::RunOutcome::Blocked { verdict, .. } => {
+                    println!("拦截: {verdict:?}");
+                }
+            }
+            println!("trace 事件: {:?}", outcome.trace_event_ids());
+            println!("trace: {}", root.join("trace.jsonl").display());
+            match &outcome {
+                dendro_runtime::RunOutcome::Direct { result, .. }
+                | dendro_runtime::RunOutcome::Executed { result, .. }
+                    if !result.ok =>
+                {
+                    ExitCode::from(1)
+                }
+                dendro_runtime::RunOutcome::Rejected { .. }
+                | dendro_runtime::RunOutcome::Blocked { .. } => ExitCode::from(1),
+                _ => ExitCode::SUCCESS,
+            }
+        }
+        Err(dendro_runtime::RunError::P0ExceedsBudget { required, limit }) => {
+            eprintln!("P0 编译预算不足: required={required} limit={limit}（未调用任何 API）");
+            eprintln!("trace: {}", root.join("trace.jsonl").display());
+            ExitCode::from(2)
+        }
+        Err(e) => {
+            eprintln!("运行失败: {e}");
+            ExitCode::from(2)
+        }
     }
 }
 

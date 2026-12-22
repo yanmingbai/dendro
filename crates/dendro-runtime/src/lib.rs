@@ -8,6 +8,7 @@
 //! 后续扩展（世界模型 / 预演）并入时以本 crate 为基础。
 
 pub mod abort;
+pub mod artifact;
 pub mod bridge;
 pub mod budget;
 pub mod compute;
@@ -15,10 +16,12 @@ pub mod context;
 pub mod cycle;
 pub mod demo;
 pub mod dispatch;
+pub mod envelope;
 pub mod finder;
 pub mod friction;
 pub mod probe;
 pub mod review;
+pub mod run;
 pub mod self_model;
 pub mod step;
 pub mod tiering;
@@ -26,6 +29,7 @@ pub mod tools_import;
 mod trace_sink;
 
 pub use abort::{AbortHandle, Aborted};
+pub use artifact::{build_toc, read_artifact, ReadMode, TocEntry};
 pub use bridge::{project_registry_entry, score_view, view_from_spec, ToolMetadataView};
 pub use budget::{
     BudgetDimension, BudgetExceeded, BudgetGuard, BudgetLimits, BudgetRemaining, BudgetSnapshot,
@@ -44,6 +48,11 @@ pub use demo::{run_demo, DemoSummary, DEMO_ENV_VAR};
 pub use dispatch::{
     arg_str, DirectMatcher, ToolCallRequest, ToolCallResult, ToolDispatch, ToolHandler, ToolSpec,
 };
+pub use envelope::{
+    guardrail_response, spill_to_artifact, truncate_chars, wrap_invalid_envelope, ArtifactRef,
+    EnvelopeLimits, EnvelopeMeta, EnvelopeStatus, EnvelopeTrace, RequestEnvelope, ResponseEnvelope,
+    TaskSpec, DEFAULT_INLINE_THRESHOLD_CHARS, DEFAULT_MAX_SUMMARY_CHARS,
+};
 pub use finder::{
     dispatch_from_proposal, dispatch_from_proposal_with_vision, find_candidates,
     resolve_dispatch_permission, try_dispatch_direct, CandidateSource, CandidateTool,
@@ -55,6 +64,10 @@ pub use friction::{
 };
 pub use probe::{ProbeOutcome, ProbeRunner, ProbeVerdict};
 pub use review::{proposal_from_candidate, LedgerOutcome, PendingItem, ProposalLedger, Reviewer};
+pub use run::{
+    run_once, run_once_cli, run_once_envelope, RunError, RunOptions, RunOutcome,
+    DEFAULT_OUTPUT_SCHEMA_HINT, DEFAULT_SYSTEM_CONTRACT,
+};
 pub use self_model::{
     DerivationReport, FactCycleStats, L4CallStats, SelfModelBuilder, ToolUsageStats, WindowSpec,
     MIN_SAMPLES,

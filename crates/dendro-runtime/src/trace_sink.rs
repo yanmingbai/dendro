@@ -85,22 +85,41 @@ impl TraceSink {
         kind: EventKind,
     ) -> Result<String> {
         let id = self.event_id(subject, tag);
-        self.append_full(&id, ts_wall, kind)?;
+        self.append_full(&id, ts_wall, None, kind)?;
         Ok(id)
     }
 
     pub fn append_with_id(&mut self, id: &str, kind: EventKind) -> Result<()> {
-        self.append_full(id, Utc::now(), kind)
+        self.append_full(id, Utc::now(), None, kind)
     }
 
-    fn append_full(&mut self, id: &str, ts_wall: DateTime<Utc>, kind: EventKind) -> Result<()> {
+    /// `task.*` 事件必须带 task_id（trace 校验口径）；H.8 主循环用 subject 兼作 task_id。
+    pub fn append_task(
+        &mut self,
+        subject: &str,
+        task_id: &str,
+        tag: &str,
+        kind: EventKind,
+    ) -> Result<String> {
+        let id = self.event_id(subject, tag);
+        self.append_full(&id, Utc::now(), Some(task_id.to_string()), kind)?;
+        Ok(id)
+    }
+
+    fn append_full(
+        &mut self,
+        id: &str,
+        ts_wall: DateTime<Utc>,
+        task_id: Option<String>,
+        kind: EventKind,
+    ) -> Result<()> {
         let mono = ts_wall.timestamp_millis().try_into().unwrap_or(u64::MAX);
         let event = TraceEvent {
             event_id: id.to_string(),
             ts_wall,
             ts_mono_ms: mono,
             trace_id: Some(self.trace_id.clone()),
-            task_id: None,
+            task_id,
             session_id: None,
             actor: Actor::Daemon,
             host: self.host.clone(),

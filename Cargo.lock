@@ -112,6 +112,7 @@ dependencies = [
  "chrono",
  "dendro-proto",
  "dendro-store",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",
