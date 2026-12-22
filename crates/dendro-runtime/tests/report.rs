@@ -1,15 +1,18 @@
 //! H.12 审计对比面板离线测试：空 root 诚实零值、混合事件精确聚合、
-//! 三渲染器有效性与 HTML 转义防护、只读保证（账本逐字节不变）。
+//! 三渲染器有效性与 HTML 转义防护、只读保证（账本逐字节不变）、
+//! v2.23 采纳后验证（pending 诚实 + before/after 实测对账）。
 
 use std::path::Path;
 
+use chrono::{TimeZone, Utc};
 use dendro_proto::{
     Blame, Confidence, ErrorData, EventKind, FailureClass, FrictionDetectedData, FrictionType,
-    IdeaLoggedData, StepActData, StepObserveData, StepStatus, TaskEndData, TaskStatus,
-    UserFeedback,
+    IdeaLoggedData, ProposalEventData, ProposalStage, StepActData, StepObserveData, StepStatus,
+    TaskEndData, TaskStatus, UserFeedback,
 };
 use dendro_runtime::report::{
-    build_report, render_html, render_json, render_md, AuditReport, PENDING_BASELINE,
+    build_report, render_html, render_json, render_md, AuditReport, ProposalVerification,
+    PENDING_BASELINE,
 };
 use dendro_runtime::TraceSink;
 use tempfile::tempdir;
@@ -575,4 +578,255 @@ fn all_three_renderers_include_session_section_safely() {
     assert!(!html.contains("<script"));
     assert!(html.contains("&lt;b&gt;"), "注入文本必须被 esc() 转义");
     assert!(!html.contains("http://") && !html.contains("https://"));
+}
+
+// ---------------------------------------------------------------------------
+// 6/7) v2.23 采纳后验证：pending 诚实 + before/after 实测对账
+// ---------------------------------------------------------------------------
+
+/// 写提案 journal：一条已批准 prop-fric（带目标键）+ 一条未批准 prop-fric 草稿。
+fn write_fric_proposals(root: &Path) {
+    std::fs::create_dir_all(root.join("proposals")).unwrap();
+    let rec = |pid: &str| {
+        serde_json::json!({
+            "op": "put",
+            "proposal": {
+                "proposal_id": pid,
+                "evidence": { "summary": format!("高频摩擦规程：Bash × QODER_NONZERO_EXIT（{pid}）") },
+                "diff": { "tool_name": "Bash", "error_code": "QODER_NONZERO_EXIT", "status": "pending_review" },
+                "approval": { "required": "human", "decision": null },
+            }
+        })
+    };
+    std::fs::write(
+        root.join("proposals").join("proposals.jsonl"),
+        format!(
+            "{}\n{}\n",
+            rec("prop-fric-deadbeef"),
+            rec("prop-fric-cafe0000")
+        ),
+    )
+    .unwrap();
+}
+
+/// JSON 往返后 f64 字段可能有 ulp 级偏差，按 9 位小数容差比较；其余字段精确相等。
+fn assert_ver_close(a: &ProposalVerification, b: &ProposalVerification) {
+    assert_eq!(a.proposal_id, b.proposal_id);
+    assert_eq!(a.tool_name, b.tool_name);
+    assert_eq!(a.error_code, b.error_code);
+    assert_eq!(a.approved_at, b.approved_at);
+    assert_eq!(
+        (a.before_calls, a.before_friction),
+        (b.before_calls, b.before_friction)
+    );
+    assert_eq!(
+        (a.after_calls, a.after_friction),
+        (b.after_calls, b.after_friction)
+    );
+    assert_eq!(a.verdict, b.verdict);
+    assert_eq!(a.note, b.note);
+    let round = |x: Option<f64>| x.map(|v| (v * 1e9).round() / 1e9);
+    assert_eq!(round(a.before_rate), round(b.before_rate));
+    assert_eq!(round(a.after_rate), round(b.after_rate));
+    assert_eq!(round(a.rate_delta), round(b.rate_delta));
+}
+
+#[test]
+fn approved_prop_fric_waits_for_observation_without_fabricating() {
+    let dir = tempdir().unwrap();
+    let mut sink = TraceSink::open(dir.path().join("trace.jsonl"), "verify-pending").unwrap();
+    let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let t1 = Utc.with_ymd_and_hms(2026, 1, 2, 0, 0, 0).unwrap();
+    // 基线期：10 次 Bash ok + 1 次目标摩擦
+    for n in 0..10 {
+        sink.append_at(
+            &format!("b{n}"),
+            "step.act",
+            t0,
+            step_act(&format!("q-b{n}"), "qoder", "Bash"),
+        )
+        .unwrap();
+    }
+    sink.append_at(
+        "bf0",
+        "friction.detected",
+        t0,
+        friction("Bash", "QODER_NONZERO_EXIT"),
+    )
+    .unwrap();
+    // 批准事件（review.decide 写入）——其后无任何新事件
+    sink.append_at(
+        "prop-fric-deadbeef",
+        "proposal",
+        t1,
+        EventKind::Proposal(ProposalEventData {
+            proposal_id: "prop-fric-deadbeef".into(),
+            target_ref: "policy:prop-fric-deadbeef".into(),
+            stage: Some(ProposalStage::Approved),
+            detail: None,
+        }),
+    )
+    .unwrap();
+    drop(sink);
+    write_fric_proposals(dir.path());
+
+    let r = build_report(dir.path(), 10).unwrap();
+    // 仅已批准且有批准锚点的 prop-fric 进入验证（草稿 prop-fric-cafe0000 无锚点）
+    assert_eq!(r.proposal_verifications.len(), 1);
+    let v = &r.proposal_verifications[0];
+    assert_eq!(v.proposal_id, "prop-fric-deadbeef");
+    assert_eq!(v.tool_name, "Bash");
+    assert_eq!(v.error_code, "QODER_NONZERO_EXIT");
+    assert_eq!((v.before_calls, v.before_friction), (11, 1));
+    assert!((v.before_rate.unwrap() - 1.0 / 11.0).abs() < 1e-9);
+    assert_eq!((v.after_calls, v.after_friction), (0, 0));
+    assert_eq!(v.after_rate, None, "观察期分母 0 → None，绝不以 0% 冒充");
+    assert_eq!(v.rate_delta, None);
+    assert_eq!(v.verdict, PENDING_BASELINE);
+    assert!(v.note.contains("等待新会话"), "{:?}", v.note);
+
+    // 改进表：该行保持 pending_baseline，after 注明已批准+等待观察
+    let row = r
+        .improvements
+        .iter()
+        .find(|i| i.evidence_id == "prop-fric-deadbeef")
+        .unwrap();
+    assert_eq!(row.before_metric, PENDING_BASELINE);
+    assert!(row.after_metric.contains("已裁决: approved"));
+    assert!(row.after_metric.contains("等待新会话"));
+    // 三渲染器不得出现任何收益结论
+    let md = render_md(&r);
+    assert!(!md.contains("improved"), "无观察期绝不出 improved");
+    let html = render_html(&r);
+    assert!(!html.contains("improved"));
+    let back: AuditReport = serde_json::from_str(&render_json(&r)).unwrap();
+    assert_eq!(back.proposal_verifications.len(), 1);
+    assert_ver_close(
+        &back.proposal_verifications[0],
+        &r.proposal_verifications[0],
+    );
+}
+
+#[test]
+fn approved_prop_fric_reconciles_measured_before_after() {
+    let dir = tempdir().unwrap();
+    let mut sink = TraceSink::open(dir.path().join("trace.jsonl"), "verify-delta").unwrap();
+    let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let t1 = Utc.with_ymd_and_hms(2026, 1, 2, 0, 0, 0).unwrap();
+    let t2 = Utc.with_ymd_and_hms(2026, 1, 3, 0, 0, 0).unwrap();
+    // 基线期：90 ok + 10 目标摩擦 = 100 次调用 / 10.0%
+    for n in 0..90 {
+        sink.append_at(
+            &format!("b{n}"),
+            "step.act",
+            t0,
+            step_act(&format!("q-b{n}"), "qoder", "Bash"),
+        )
+        .unwrap();
+    }
+    for n in 0..10 {
+        sink.append_at(
+            &format!("bf{n}"),
+            "friction.detected",
+            t0,
+            friction("Bash", "QODER_NONZERO_EXIT"),
+        )
+        .unwrap();
+    }
+    // 其他工具的摩擦不得进本提案分母
+    sink.append_at(
+        "ed0",
+        "friction.detected",
+        t0,
+        friction("Edit", "QODER_TOOL_ERROR"),
+    )
+    .unwrap();
+    // 批准分界
+    sink.append_at(
+        "prop-fric-deadbeef",
+        "proposal",
+        t1,
+        EventKind::Proposal(ProposalEventData {
+            proposal_id: "prop-fric-deadbeef".into(),
+            target_ref: "policy:prop-fric-deadbeef".into(),
+            stage: Some(ProposalStage::Approved),
+            detail: None,
+        }),
+    )
+    .unwrap();
+    // 观察期新摄入：98 ok + 2 目标摩擦 = 100 次调用 / 2.0%
+    for n in 0..98 {
+        sink.append_at(
+            &format!("a{n}"),
+            "step.act",
+            t2,
+            step_act(&format!("q-a{n}"), "qoder", "Bash"),
+        )
+        .unwrap();
+    }
+    for n in 0..2 {
+        sink.append_at(
+            &format!("af{n}"),
+            "friction.detected",
+            t2,
+            friction("Bash", "QODER_NONZERO_EXIT"),
+        )
+        .unwrap();
+    }
+    drop(sink);
+    write_fric_proposals(dir.path());
+
+    let r = build_report(dir.path(), 10).unwrap();
+    let v = &r.proposal_verifications[0];
+    assert_eq!(
+        (v.before_calls, v.before_friction),
+        (100, 10),
+        "Edit 摩擦不入分母"
+    );
+    assert!((v.before_rate.unwrap() - 0.10).abs() < 1e-9);
+    assert_eq!((v.after_calls, v.after_friction), (100, 2));
+    assert!((v.after_rate.unwrap() - 0.02).abs() < 1e-9);
+    assert!((v.rate_delta.unwrap() + 0.08).abs() < 1e-9, "Δ=-8.0pp");
+    assert_eq!(v.verdict, "improved");
+    assert!(v.approved_at.starts_with("2026-01-02T00:00:00"));
+    assert!(v.note.contains("实测对比"));
+
+    // 改进表行：pending_baseline 已被实测 X.X% → Y.Y%（ΔZ.Zpp｜n=A/B）替换
+    let row = r
+        .improvements
+        .iter()
+        .find(|i| i.evidence_id == "prop-fric-deadbeef")
+        .unwrap();
+    assert_eq!(row.before_metric, "10.0% → 2.0%｜Δ-8.0pp｜n=100/100");
+    assert!(row.after_metric.contains("采纳后验证: improved"));
+
+    // json：verdict 与全字段可反序列化回读
+    let json = render_json(&r);
+    assert!(json.contains("\"verdict\": \"improved\""));
+    let back: AuditReport = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        back.proposal_verifications.len(),
+        r.proposal_verifications.len()
+    );
+    assert_ver_close(
+        &back.proposal_verifications[0],
+        &r.proposal_verifications[0],
+    );
+    // md/html：实测串入表 + 诚实声明同步；html 零 script/外链
+    let md = render_md(&r);
+    assert!(md.contains("10.0% → 2.0%｜Δ-8.0pp｜n=100/100"), "{md}");
+    assert!(md.contains("采纳后验证（v2.23）"));
+    let html = render_html(&r);
+    assert!(html.contains("10.0% → 2.0%｜Δ-8.0pp｜n=100/100"));
+    assert!(html.contains("采纳后验证（v2.23）"));
+    assert!(!html.contains("<script"));
+    assert!(!html.contains("http://") && !html.contains("https://"));
+    // 未批准草稿维持原口径（pending_baseline｜待人工裁决）
+    let draft = r
+        .improvements
+        .iter()
+        .find(|i| i.evidence_id == "prop-fric-cafe0000")
+        .unwrap();
+    assert_eq!(draft.before_metric, PENDING_BASELINE);
+    assert_eq!(draft.after_metric, "待人工裁决");
 }

@@ -3,6 +3,10 @@
 //! proposals/proposals.jsonl / artifacts/ 元数据，确定性派生 `AuditReport`，
 //! 三种渲染器（json / md / 单文件 html，零外部依赖）。
 //!
+//! v2.23 采纳后验证：已批准 `prop-fric-*` 提案按批准时点切 before/after 窗口
+//! 实测目标摩擦率（docs/03 H.13 采纳后验证段），观察期无数据一律
+//! `pending_baseline`，严禁编造收益。
+//!
 //! 诚实纪律：实测 / 估算 / 参考 / unknown 四类严格分列（`Disclosure`），
 //! 无前后基线的对比一律显式 `"pending_baseline"`，绝不编造提升百分比；
 //! 全程只读——不写 `<root>` 内任何账本文件。
@@ -10,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use dendro_store::{Result, StoreError, TraceStore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -75,6 +79,39 @@ pub struct ImprovementDelta {
     pub benefit: String,
 }
 
+/// 采纳后验证摘要（v2.23，docs/03 H.13 采纳后验证段）：已批准 `prop-fric-*`
+/// 提案的目标摩擦 before/after 实测对比。窗口切分锚点 = 批准时刻
+/// `approved_at`（trace `proposal(stage=approved)` 事件的 `ts_wall`，缺 trace
+/// 事件时回落提案 journal 的 `transition(next=approved).at`）。
+///
+/// 分母口径 `calls(tool)` = `step.act(status=ok, capability=tool)` +
+/// `friction.detected(wanted=tool)`；诚实判据：观察期分母 0 或基线分母 0 →
+/// `verdict=pending_baseline`（等待新会话），绝不以 0% 或 improved 冒充。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProposalVerification {
+    pub proposal_id: String,
+    /// 目标键（来自提案 `diff.tool_name`，确定性读取，不做文本猜测）。
+    pub tool_name: String,
+    /// 目标键（来自提案 `diff.error_code`）。
+    pub error_code: String,
+    /// 前后分界（RFC3339）：`ts <= approved_at` 基线期，`ts > approved_at` 观察期。
+    pub approved_at: String,
+    pub before_calls: usize,
+    pub before_friction: usize,
+    /// before_friction / before_calls；分母 0 → None（不以 0 冒充）。
+    pub before_rate: Option<f64>,
+    pub after_calls: usize,
+    pub after_friction: usize,
+    /// after_friction / after_calls；分母 0 → None。
+    pub after_rate: Option<f64>,
+    /// after_rate − before_rate（负值 = 摩擦率下降）；任一 rate None → None。
+    pub rate_delta: Option<f64>,
+    /// `pending_baseline` | `improved` | `regressed` | `unchanged`。
+    pub verdict: String,
+    /// 判据说明（等待新会话 / 实测口径等，显式写清）。
+    pub note: String,
+}
+
 /// 会话维度汇总（v2.20）：按事件 id 的幂等指纹前缀 `ev-qdr-<fid>` 归属源会话，
 /// 无法归属的事件统一入 `"unscoped"`（绝不静默丢弃）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -125,6 +162,9 @@ pub struct AuditReport {
     /// 多会话对比（按 first_ts → session_id 排序，v2.20）。
     pub sessions: Vec<SessionSummary>,
     pub improvements: Vec<ImprovementDelta>,
+    /// 已批准 prop-fric 提案的采纳后对账（v2.23；无已批准提案 → 空数组）。
+    #[serde(default)]
+    pub proposal_verifications: Vec<ProposalVerification>,
     pub disclosure: Disclosure,
 }
 
@@ -152,6 +192,10 @@ pub fn build_report(root: &Path, top_n: usize) -> Result<AuditReport> {
     let mut direct_evidence: Option<String> = None;
     let mut guardrail_evidence: Vec<(String, u64)> = Vec::new();
     let mut malformed_evidence: Option<String> = None;
+    // v2.23 采纳后验证采集器：成功闭环 (ts, tool)、摩擦 (ts, tool, code)、批准边界 pid→ts
+    let mut tool_calls: Vec<(String, String)> = Vec::new();
+    let mut frictions_ts: Vec<(String, String, String)> = Vec::new();
+    let mut approved_anchors: BTreeMap<String, String> = BTreeMap::new();
 
     for ev in &events {
         let tag = ev.get("event").and_then(Value::as_str).unwrap_or_default();
@@ -165,6 +209,12 @@ pub fn build_report(root: &Path, top_n: usize) -> Result<AuditReport> {
                 let ok = ev.get("status").and_then(Value::as_str) == Some("ok");
                 if ok {
                     kpi.tool_ok += 1;
+                    if let (Some(cap), Some(ts)) = (
+                        ev.get("capability").and_then(Value::as_str),
+                        ev.get("ts_wall").and_then(Value::as_str),
+                    ) {
+                        tool_calls.push((ts.to_string(), cap.to_string()));
+                    }
                 }
                 if ev
                     .get("step_id")
@@ -201,6 +251,9 @@ pub fn build_report(root: &Path, top_n: usize) -> Result<AuditReport> {
                 if code == "QODER_INTERRUPTED" {
                     interrupted += 1;
                 }
+                if let Some(ts) = ev.get("ts_wall").and_then(Value::as_str) {
+                    frictions_ts.push((ts.to_string(), tool.clone(), code.clone()));
+                }
                 let g = friction_groups.entry((tool, code)).or_insert((0, vec![]));
                 g.0 += 1;
                 if g.1.len() < 3 {
@@ -223,6 +276,18 @@ pub fn build_report(root: &Path, top_n: usize) -> Result<AuditReport> {
             "task.end" => {
                 task_ends += 1;
                 est_tokens += ev.get("tokens_est").and_then(Value::as_u64).unwrap_or(0);
+            }
+            "proposal" if ev.get("stage").and_then(Value::as_str) == Some("approved") => {
+                if let (Some(pid), Some(ts)) = (
+                    ev.get("proposal_id").and_then(Value::as_str),
+                    ev.get("ts_wall").and_then(Value::as_str),
+                ) {
+                    // 一提案一裁决为准；异常多条 approved 时取最早时刻作分界
+                    approved_anchors
+                        .entry(pid.to_string())
+                        .and_modify(|b| *b = b.clone().min(ts.to_string()))
+                        .or_insert(ts.to_string());
+                }
             }
             _ => {}
         }
@@ -360,14 +425,25 @@ pub fn build_report(root: &Path, top_n: usize) -> Result<AuditReport> {
     // 提案账本（只读逐行解析，不走 store API 以免创建文件）
     let proposals = read_jsonl_values(&root.join("proposals").join("proposals.jsonl"));
 
+    let proposal_verifications =
+        build_verifications(&tool_calls, &frictions_ts, &approved_anchors, &proposals);
+
     let improvements = build_improvements(
         &top,
         &guardrail_evidence,
         direct_evidence.as_deref(),
         malformed_evidence.as_deref(),
         &proposals,
+        &proposal_verifications,
     );
-    let disclosure = build_disclosure(&kpi, idea_logged, task_ends, &proposals, &sessions);
+    let disclosure = build_disclosure(
+        &kpi,
+        idea_logged,
+        task_ends,
+        &proposals,
+        &sessions,
+        &proposal_verifications,
+    );
 
     Ok(AuditReport {
         root: root.to_string_lossy().into_owned(),
@@ -378,6 +454,7 @@ pub fn build_report(root: &Path, top_n: usize) -> Result<AuditReport> {
         top_friction: top,
         sessions,
         improvements,
+        proposal_verifications,
         disclosure,
     })
 }
@@ -501,6 +578,153 @@ fn read_jsonl_values(path: &Path) -> Vec<Value> {
     }
 }
 
+/// RFC3339 时序比较（解析优先，解析失败回落字典序——同格式下字典序即时序）。
+fn ts_at_or_before(ts: &str, boundary: &str) -> bool {
+    match (
+        DateTime::parse_from_rfc3339(ts),
+        DateTime::parse_from_rfc3339(boundary),
+    ) {
+        (Ok(a), Ok(b)) => a <= b,
+        _ => ts <= boundary,
+    }
+}
+
+/// v2.23 采纳后验证：对**已批准且含确定性目标键** (`diff.tool_name`×`diff.error_code`)
+/// 的 `prop-fric-*` 提案，按 `approved_at` 切 before/after 窗口实测目标摩擦率。
+/// 未批准 / 无目标键 → 不产出验证条目（改进表维持 `pending_baseline` 原口径）。
+fn build_verifications(
+    tool_calls: &[(String, String)],
+    frictions_ts: &[(String, String, String)],
+    trace_approved: &BTreeMap<String, String>,
+    proposals: &[Value],
+) -> Vec<ProposalVerification> {
+    // 边界锚点：trace proposal(stage=approved) 优先，journal transition(next=approved) 兜底
+    let mut journal_anchors: BTreeMap<String, String> = BTreeMap::new();
+    for rec in proposals {
+        if rec.get("op").and_then(Value::as_str) != Some("transition") {
+            continue;
+        }
+        if rec.get("next").and_then(Value::as_str) != Some("approved") {
+            continue;
+        }
+        if let (Some(pid), Some(at)) = (
+            rec.get("proposal_id").and_then(Value::as_str),
+            rec.get("at").and_then(Value::as_str),
+        ) {
+            journal_anchors
+                .entry(pid.to_string())
+                .and_modify(|b| *b = b.clone().min(at.to_string()))
+                .or_insert(at.to_string());
+        }
+    }
+    let mut out = Vec::new();
+    for rec in proposals {
+        let Some(p) = rec.get("proposal") else {
+            continue;
+        };
+        let pid = p
+            .get("proposal_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !pid.starts_with("prop-fric-") {
+            continue;
+        }
+        let tool = p
+            .pointer("/diff/tool_name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let code = p
+            .pointer("/diff/error_code")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if tool.is_empty() || code.is_empty() {
+            continue;
+        }
+        let Some(boundary) = trace_approved
+            .get(pid)
+            .or_else(|| journal_anchors.get(pid))
+            .cloned()
+        else {
+            continue; // 未批准 → 不在验证范围
+        };
+        let (mut before_calls, mut before_friction) = (0usize, 0usize);
+        let (mut after_calls, mut after_friction) = (0usize, 0usize);
+        for (ts, t) in tool_calls {
+            if t != tool {
+                continue;
+            }
+            if ts_at_or_before(ts, &boundary) {
+                before_calls += 1;
+            } else {
+                after_calls += 1;
+            }
+        }
+        for (ts, t, c) in frictions_ts {
+            if t != tool {
+                continue;
+            }
+            if ts_at_or_before(ts, &boundary) {
+                before_calls += 1;
+                if c == code {
+                    before_friction += 1;
+                }
+            } else {
+                after_calls += 1;
+                if c == code {
+                    after_friction += 1;
+                }
+            }
+        }
+        let before_rate = (before_calls > 0).then(|| before_friction as f64 / before_calls as f64);
+        let after_rate = (after_calls > 0).then(|| after_friction as f64 / after_calls as f64);
+        const EPS: f64 = 1e-9;
+        let (verdict, rate_delta, note) = match (before_rate, after_rate) {
+            (Some(b), Some(a)) => {
+                let d = a - b;
+                let v = if d < -EPS {
+                    "improved"
+                } else if d > EPS {
+                    "regressed"
+                } else {
+                    "unchanged"
+                };
+                (
+                    v.to_string(),
+                    Some(d),
+                    format!("实测对比：分母 n={before_calls}/{after_calls}（calls = 成功闭环 + 该工具摩擦）"),
+                )
+            }
+            (None, _) => (
+                PENDING_BASELINE.to_string(),
+                None,
+                format!("基线期无 {tool} 调用（分母 0），无可比基线，绝不编造收益"),
+            ),
+            (Some(_), None) => (
+                PENDING_BASELINE.to_string(),
+                None,
+                format!("观察期暂无 {tool} 调用（等待新会话）"),
+            ),
+        };
+        out.push(ProposalVerification {
+            proposal_id: pid.to_string(),
+            tool_name: tool.to_string(),
+            error_code: code.to_string(),
+            approved_at: boundary,
+            before_calls,
+            before_friction,
+            before_rate,
+            after_calls,
+            after_friction,
+            after_rate,
+            rate_delta,
+            verdict,
+            note,
+        });
+    }
+    out.sort_by(|a, b| a.proposal_id.cmp(&b.proposal_id));
+    out
+}
+
 /// 从 `feasible_path` 提取括号内错误码（Qoder 适配器的固定格式）。
 fn extract_code(feasible: &str) -> String {
     const OPEN: char = '（';
@@ -526,6 +750,7 @@ fn build_improvements(
     direct_evidence: Option<&str>,
     malformed_evidence: Option<&str>,
     proposals: &[Value],
+    verifications: &[ProposalVerification],
 ) -> Vec<ImprovementDelta> {
     let mut out = Vec::new();
     for item in top {
@@ -575,6 +800,10 @@ fn build_improvements(
             benefit: "数据质量问题可审计、可追责".into(),
         });
     }
+    let ver_by_pid: BTreeMap<&str, &ProposalVerification> = verifications
+        .iter()
+        .map(|v| (v.proposal_id.as_str(), v))
+        .collect();
     for rec in proposals {
         let p = rec.get("proposal").unwrap_or(rec);
         let pid = p
@@ -590,14 +819,37 @@ fn build_improvements(
             .and_then(Value::as_str)
             .unwrap_or("(无摘要)");
         let decided = p.pointer("/approval/decision").and_then(Value::as_str);
+        let (before_metric, after_metric) = match ver_by_pid.get(pid.as_str()) {
+            // 已批准且观察期有数据 → 实测 X.X% → Y.Y%（ΔZ.Zpp｜n=A/B），替换 pending_baseline
+            Some(v) if v.verdict != PENDING_BASELINE => (
+                format!(
+                    "{:.1}% → {:.1}%｜Δ{:+.1}pp｜n={}/{}",
+                    v.before_rate.unwrap_or(0.0) * 100.0,
+                    v.after_rate.unwrap_or(0.0) * 100.0,
+                    v.rate_delta.unwrap_or(0.0) * 100.0,
+                    v.before_calls,
+                    v.after_calls
+                ),
+                format!("已裁决: approved｜采纳后验证: {}", v.verdict),
+            ),
+            // 已批准但观察期无数据 → 保持 pending_baseline，注明等待新会话
+            Some(v) => (
+                PENDING_BASELINE.to_string(),
+                format!("已裁决: approved｜{}", v.note),
+            ),
+            None => (
+                PENDING_BASELINE.to_string(),
+                decided
+                    .map(|d| format!("已裁决: {d}"))
+                    .unwrap_or_else(|| "待人工裁决".into()),
+            ),
+        };
         out.push(ImprovementDelta {
             problem: format!("模型草案待拍板：{summary}"),
             action: "H.5 提案不可变落库并进入人工审批流（一提案一裁决）".into(),
             evidence_id: pid,
-            before_metric: PENDING_BASELINE.into(),
-            after_metric: decided
-                .map(|d| format!("已裁决: {d}"))
-                .unwrap_or_else(|| "待人工裁决".into()),
+            before_metric,
+            after_metric,
             benefit: "高风险变更必经人类拍板，全程可回滚可审计".into(),
         });
     }
@@ -610,6 +862,7 @@ fn build_disclosure(
     task_ends: usize,
     proposals: &[Value],
     sessions: &[SessionSummary],
+    verifications: &[ProposalVerification],
 ) -> Disclosure {
     let mut d = Disclosure::default();
     d.measured.push(format!(
@@ -665,6 +918,24 @@ fn build_disclosure(
         "所有 before_metric={} 的对比项：无改动前基线，绝不编造提升百分比",
         PENDING_BASELINE
     ));
+    if !verifications.is_empty() {
+        let settled = verifications
+            .iter()
+            .filter(|v| v.verdict != PENDING_BASELINE)
+            .count();
+        d.measured.push(format!(
+            "采纳后验证（v2.23）：已批准 prop-fric 提案 {} 条按批准时刻切窗实测（有结论 {} 条，等待观察 {} 条）；边界=trace proposal(stage=approved).ts_wall（journal transition 兜底）；分母口径 calls = step.act(ok, capability=tool) + friction(wanted=tool)——v2.22 benign_nonzero 的 error 事件无工具字段不计入分母，分母略偏保守",
+            verifications.len(),
+            settled,
+            verifications.len() - settled
+        ));
+    }
+    if verifications.iter().any(|v| v.verdict == PENDING_BASELINE) {
+        d.unknown.push(
+            "已批准 prop-fric 的 before_metric=pending_baseline：观察期该工具暂无调用或基线分母 0 → 等待新会话，绝不以 0% 或「下降结论」冒充收益"
+                .into(),
+        );
+    }
     d
 }
 
