@@ -368,3 +368,216 @@ fn compile_is_deterministic_and_survives_dependency_cycles() {
     assert_eq!(estimate_tokens("年轮"), 4);
     assert_eq!(estimate_tokens(""), 0);
 }
+
+// ---------------------------------------------------------------------------
+// H.7 闸门接线：CompiledContext::allowlist() → ReasoningStep 幻觉闸门 /
+// dispatch_from_proposal 执行闸门（偷渡前提拦截、越权工具拦截、双命中放行）
+// ---------------------------------------------------------------------------
+
+use chrono::Utc;
+use dendro_proto::{CandidateProposal, Confidence, SuggestedAction, WorkspaceSnapshot};
+use dendro_runtime::abort::AbortHandle;
+use dendro_runtime::budget::{BudgetGuard, BudgetLimits};
+use dendro_runtime::compute::MockBackend;
+use dendro_runtime::finder::{dispatch_from_proposal, dispatch_from_proposal_with_vision};
+use dendro_runtime::step::{ReasoningStep, StepVerdict};
+use dendro_runtime::{DispatchStatus, ToolDispatch, TraceSink};
+use dendro_store::TraceStore;
+use tempfile::tempdir;
+
+fn snapshot_with(grounded: &[&str]) -> WorkspaceSnapshot {
+    WorkspaceSnapshot {
+        trace_id: "trace-vision".into(),
+        current_goal: "验证本轮视野白名单闸门".into(),
+        active_constraints: vec!["A3 不外发".into()],
+        grounded_facts: grounded.iter().map(|s| s.to_string()).collect(),
+        recent_anomalies: vec![],
+        token_budget: 4096,
+        created_at: Utc::now(),
+    }
+}
+
+fn l4_proposal(premises: &[&str]) -> CandidateProposal {
+    CandidateProposal {
+        proposal_summary: "把重命名剧本蒸馏为 deterministic_api".into(),
+        premise_ids: premises.iter().map(|s| s.to_string()).collect(),
+        missing_slots: vec![],
+        confidence: Confidence::Medium,
+        suggested_action: SuggestedAction {
+            kind: "distill_capability".into(),
+            target: Some("rename-files".into()),
+            detail: None,
+        },
+    }
+}
+
+fn tool_call_proposal(target: &str, detail: &str) -> CandidateProposal {
+    CandidateProposal {
+        proposal_summary: "用确定性工具完成本轮计算".into(),
+        premise_ids: vec![],
+        missing_slots: vec![],
+        confidence: Confidence::Medium,
+        suggested_action: SuggestedAction {
+            kind: "tool_call".into(),
+            target: Some(target.into()),
+            detail: Some(detail.into()),
+        },
+    }
+}
+
+fn error_classes(trace_path: &std::path::Path) -> Vec<(String, String)> {
+    TraceStore::open(trace_path)
+        .unwrap()
+        .all()
+        .iter()
+        .filter(|e| e.kind.tag() == "error")
+        .map(|e| {
+            let json = serde_json::to_value(e).unwrap();
+            (
+                json["class"].as_str().unwrap().to_string(),
+                json["message"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn tag_counts(trace_path: &std::path::Path) -> Vec<(String, usize)> {
+    let store = TraceStore::open(trace_path).unwrap();
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for ev in store.all() {
+        let tag = ev.kind.tag().to_string();
+        match out.iter_mut().find(|(t, _)| *t == tag) {
+            Some((_, n)) => *n += 1,
+            None => out.push((tag, 1)),
+        }
+    }
+    out.sort();
+    out
+}
+
+fn open_step(dir: &std::path::Path, name: &str) -> ReasoningStep {
+    ReasoningStep::open(
+        dir.join(format!("{name}.jsonl")),
+        AbortHandle::new(),
+        BudgetGuard::new(BudgetLimits::default()),
+    )
+    .unwrap()
+}
+
+#[test]
+fn smuggled_premise_outside_round_vision_is_blocked_as_hallucination() {
+    let dir = tempdir().unwrap();
+    // fact.b 未核验 → 编译时被拒入本轮视野（但仍在快照 grounded_facts 里）
+    let req = request(vec![
+        fact("fact.a", "已核验前提", true, false, 9, &[], None),
+        fact("fact.b", "未核验前提", false, false, 8, &[], None),
+    ]);
+    let ctx = ContextCompiler::compile(&req).unwrap();
+    assert_eq!(ctx.included_fact_ids, ["fact.a"]);
+    let allow = ctx.allowlist();
+    assert!(allow.contains_fact("fact.a") && !allow.contains_fact("fact.b"));
+
+    let snapshot = snapshot_with(&["fact.a", "fact.b"]);
+    let backend = MockBackend::new("mock-smuggle", l4_proposal(&["fact.a", "fact.b"]));
+    let mut step = open_step(dir.path(), "smuggle");
+    let report = step
+        .run_with_vision(&snapshot, &backend, Some(&allow))
+        .unwrap();
+    match &report.verdict {
+        StepVerdict::OutputHallucinated(detail) => {
+            assert!(detail.contains("fact.b"), "{detail}");
+            assert!(detail.contains("未入本轮视野"), "{detail}");
+        }
+        other => panic!("偷渡前提应拒为 OutputHallucinated，实际 {other:?}"),
+    }
+    assert!(report.response.is_none(), "被拒输出不得入报告");
+    let errors = error_classes(step.trace_path());
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].0, "output.hallucinated_premise");
+    assert!(errors[0].1.contains("fact.b"), "{errors:?}");
+
+    // 对照：同一提案不带视野（run()）→ grounded_facts 口径下放行
+    let backend2 = MockBackend::new("mock-smuggle", l4_proposal(&["fact.a", "fact.b"]));
+    let mut step2 = open_step(dir.path(), "smuggle-novision");
+    let report2 = step2.run(&snapshot, &backend2).unwrap();
+    assert_eq!(report2.verdict, StepVerdict::Accepted);
+}
+
+#[test]
+fn tool_outside_round_vision_is_rejected_before_permission_gate() {
+    let dir = tempdir().unwrap();
+    // 本轮编译没有任何候选工具 → 视野工具白名单为空
+    let req = request(vec![]);
+    let ctx = ContextCompiler::compile(&req).unwrap();
+    let allow = ctx.allowlist();
+    assert!(!allow.contains_tool("tool.text.sha256"));
+
+    let mut dispatch = ToolDispatch::with_builtins(); // sha256 在编译期白名单内
+    let proposal = tool_call_proposal("tool.text.sha256", r#"{"input":"dendro"}"#);
+
+    let mut sink = TraceSink::open(dir.path().join("vision-deny.jsonl"), "vision-gate").unwrap();
+    let outcome =
+        dispatch_from_proposal_with_vision(&proposal, &mut dispatch, Some(&mut sink), Some(&allow));
+    assert_eq!(outcome.status, DispatchStatus::Rejected);
+    assert!(outcome.result.is_none(), "越界工具 handler 不得执行");
+    assert_eq!(outcome.tool_id.as_deref(), Some("tool.text.sha256"));
+    let reason = outcome.reject_reason.unwrap();
+    assert!(reason.contains("未入本轮视野"), "{reason}");
+    // 留痕：恰好一条 error(tool.out_of_vision)；无 step.act、无 friction（工具并未缺失）
+    let tags = tag_counts(sink.path());
+    assert_eq!(tags, vec![("error".to_string(), 1)], "{tags:?}");
+    let errors = error_classes(sink.path());
+    assert_eq!(errors[0].0, "tool.out_of_vision");
+
+    // 对照：不带视野 → resolve_dispatch_permission 通过并真实执行
+    let outcome2 = dispatch_from_proposal(&proposal, &mut dispatch, None);
+    assert_eq!(outcome2.status, DispatchStatus::Executed);
+    assert!(outcome2.result.unwrap().ok);
+}
+
+#[test]
+fn fact_and_tool_both_in_vision_pass_both_gates() {
+    let dir = tempdir().unwrap();
+    let mut req = request(vec![fact(
+        "fact.a",
+        "已核验前提",
+        true,
+        false,
+        9,
+        &[],
+        None,
+    )]);
+    req.candidates = vec![cand("tool.text.sha256", 30, true)];
+    let ctx = ContextCompiler::compile(&req).unwrap();
+    let allow = ctx.allowlist();
+    assert!(allow.contains_fact("fact.a"));
+    assert!(allow.contains_tool("tool.text.sha256"));
+
+    // H.3 侧：前提全在视野内 → Accepted
+    let backend = MockBackend::new("mock-ok", l4_proposal(&["fact.a"]));
+    let mut step = open_step(dir.path(), "vision-ok");
+    let report = step
+        .run_with_vision(&snapshot_with(&["fact.a"]), &backend, Some(&allow))
+        .unwrap();
+    assert_eq!(report.verdict, StepVerdict::Accepted);
+    assert_eq!(
+        tag_counts(step.trace_path()),
+        vec![("idea.logged".to_string(), 1)]
+    );
+
+    // H.6.1 侧：工具在视野内 → 真实执行并留 step.act
+    let mut dispatch = ToolDispatch::with_builtins();
+    let mut sink =
+        TraceSink::open(dir.path().join("vision-ok-dispatch.jsonl"), "vision-ok").unwrap();
+    let outcome = dispatch_from_proposal_with_vision(
+        &tool_call_proposal("tool.text.sha256", r#"{"input":"dendro"}"#),
+        &mut dispatch,
+        Some(&mut sink),
+        Some(&allow),
+    );
+    assert_eq!(outcome.status, DispatchStatus::Executed);
+    let result = outcome.result.unwrap();
+    assert!(result.ok, "{}", result.output);
+    assert_eq!(result.output.len(), 64, "sha256 hex 输出");
+    assert_eq!(tag_counts(sink.path()), vec![("step.act".to_string(), 1)]);
+}

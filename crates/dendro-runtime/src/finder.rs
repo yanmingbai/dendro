@@ -11,6 +11,7 @@ use dendro_store::ToolRegistry;
 use serde_json::{json, Value};
 
 use crate::bridge::{project_registry_entry, score_view, view_from_spec, ToolMetadataView};
+use crate::context::ContextAllowlist;
 use crate::dispatch::{ToolCallRequest, ToolCallResult, ToolDispatch};
 use crate::friction::sanitize;
 use crate::trace_sink::TraceSink;
@@ -203,7 +204,20 @@ pub fn resolve_dispatch_permission(
 pub fn dispatch_from_proposal(
     proposal: &CandidateProposal,
     dispatch: &mut ToolDispatch,
+    trace: Option<&mut TraceSink>,
+) -> DispatchOutcome {
+    dispatch_from_proposal_with_vision(proposal, dispatch, trace, None)
+}
+
+/// 带本轮视野（H.7 `CompiledContext::allowlist()`）的后置委派：
+/// **未入本轮视野的工具先于 `resolve_dispatch_permission` 被 fail-closed 拒绝并留痕**
+/// （class=`tool.out_of_vision`，不写 friction——工具并非缺失，而是越界引用），
+/// 即使它已在 `ToolDispatch` 编译期白名单内也不可执行；handler 绝不被调用。
+pub fn dispatch_from_proposal_with_vision(
+    proposal: &CandidateProposal,
+    dispatch: &mut ToolDispatch,
     mut trace: Option<&mut TraceSink>,
+    vision: Option<&ContextAllowlist>,
 ) -> DispatchOutcome {
     let action = &proposal.suggested_action;
     if action.kind != "tool_call" {
@@ -248,6 +262,34 @@ pub fn dispatch_from_proposal(
             };
         }
     };
+
+    // H.7 视野闸门：未入本轮编译白名单的工具，先于执行权闸门 fail-closed
+    if let Some(v) = vision {
+        if !v.contains_tool(&target) {
+            let reason = format!(
+                "工具 `{target}` 未入本轮视野（H.7 编译白名单），fail-closed 拒绝执行（发现 ≠ 执行 ≠ 本轮可见）"
+            );
+            let mut ids = Vec::new();
+            if let Some(sink) = trace.as_mut() {
+                if let Ok(id) = record_error(
+                    sink,
+                    &target,
+                    "tool.out_of_vision",
+                    &reason,
+                    FailureClass::ModelMisunderstanding,
+                ) {
+                    ids.push(id);
+                }
+            }
+            return DispatchOutcome {
+                status: DispatchStatus::Rejected,
+                tool_id: Some(target),
+                result: None,
+                reject_reason: Some(reason),
+                trace_event_ids: ids,
+            };
+        }
+    }
 
     if let Err(rej) = resolve_dispatch_permission(&target, dispatch) {
         let mut ids = Vec::new();

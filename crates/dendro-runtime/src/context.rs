@@ -150,6 +150,42 @@ pub enum CompileError {
     P0ExceedsBudget { required: usize, limit: usize },
 }
 
+/// 本轮视野白名单（H.7 → H.3 幻觉闸门 / H.6.1 执行闸门的接线载体）：
+/// 只有编译时真实入选的事实与工具属于「本轮视野」，越界引用一律 fail-closed。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ContextAllowlist {
+    facts: BTreeSet<String>,
+    tools: BTreeSet<String>,
+}
+
+impl ContextAllowlist {
+    pub fn contains_fact(&self, fact_id: &str) -> bool {
+        self.facts.contains(fact_id)
+    }
+
+    pub fn contains_tool(&self, tool_id: &str) -> bool {
+        self.tools.contains(tool_id)
+    }
+
+    pub fn facts(&self) -> &BTreeSet<String> {
+        &self.facts
+    }
+
+    pub fn tools(&self) -> &BTreeSet<String> {
+        &self.tools
+    }
+}
+
+impl CompiledContext {
+    /// 由入选白名单生成闸门用的本轮视野（含 `included_*` 的全量拷贝，有序去重）。
+    pub fn allowlist(&self) -> ContextAllowlist {
+        ContextAllowlist {
+            facts: self.included_fact_ids.iter().cloned().collect(),
+            tools: self.included_tool_ids.iter().cloned().collect(),
+        }
+    }
+}
+
 impl std::fmt::Display for CompileError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

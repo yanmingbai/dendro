@@ -15,6 +15,7 @@ use dendro_store::{Result, TraceStore};
 use crate::abort::AbortHandle;
 use crate::budget::{BudgetGuard, BudgetSnapshot, BudgetUsage};
 use crate::compute::{ComputeBackend, ComputeError, ComputeResponse};
+use crate::context::ContextAllowlist;
 use crate::trace_sink::TraceSink;
 
 /// 单步裁决。`error_class` 与 docs/03 H.3 的 trace class 口径一一对应。
@@ -102,6 +103,18 @@ impl ReasoningStep {
         &mut self,
         snapshot: &WorkspaceSnapshot,
         backend: &dyn ComputeBackend,
+    ) -> Result<StepReport> {
+        self.run_with_vision(snapshot, backend, None)
+    }
+
+    /// 带本轮视野（H.7 `CompiledContext::allowlist()`）的单步闭环：
+    /// 幻觉闸门在 `grounded_facts` 之外**再收紧一层**——未入本轮视野的前提同样拒为
+    /// `OutputHallucinated`（偷渡前提 = 快照里有、但本轮编译未入选，docs/03 H.3+H.7）。
+    pub fn run_with_vision(
+        &mut self,
+        snapshot: &WorkspaceSnapshot,
+        backend: &dyn ComputeBackend,
+        vision: Option<&ContextAllowlist>,
     ) -> Result<StepReport> {
         let subject = snapshot.trace_id.clone();
         let mut trace_event_ids = Vec::new();
@@ -228,16 +241,33 @@ impl ReasoningStep {
             trace_event_ids.push(id);
             return Ok(self.report(StepVerdict::OutputInvalid(detail), None, trace_event_ids));
         }
-        let hallucinated: Vec<&String> = response
+        let out_of_grounded: Vec<&String> = response
             .proposal
             .premise_ids
             .iter()
             .filter(|p| !snapshot.grounded_facts.contains(p))
             .collect();
-        if !hallucinated.is_empty() {
-            let detail = format!(
-                "premise_ids 引用了 grounded_facts 之外的前提: {hallucinated:?}（幻觉前提拦截，docs/03 H.3）"
-            );
+        let out_of_vision: Vec<&String> = match vision {
+            Some(v) => response
+                .proposal
+                .premise_ids
+                .iter()
+                .filter(|p| !v.contains_fact(p))
+                .collect(),
+            None => vec![],
+        };
+        if !out_of_grounded.is_empty() || !out_of_vision.is_empty() {
+            let detail = match (out_of_grounded.is_empty(), out_of_vision.is_empty()) {
+                (false, true) => format!(
+                    "premise_ids 引用了 grounded_facts 之外的前提: {out_of_grounded:?}（幻觉前提拦截，docs/03 H.3）"
+                ),
+                (true, false) => format!(
+                    "premise_ids 引用了未入本轮视野的前提: {out_of_vision:?}（H.7 编译白名单拦截，docs/03 H.3+H.7）"
+                ),
+                _ => format!(
+                    "premise_ids 引用了 grounded_facts 之外的前提: {out_of_grounded:?}；且未入本轮视野: {out_of_vision:?}（幻觉前提拦截，docs/03 H.3+H.7）"
+                ),
+            };
             let id = self.record_error(
                 &subject,
                 "output.hallucinated_premise",

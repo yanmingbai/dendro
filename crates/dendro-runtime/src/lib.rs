@@ -35,9 +35,9 @@ pub use compute::{
     ComputeBackend, ComputeError, ComputeResponse, MockBackend, SubprocessJsonBackend,
 };
 pub use context::{
-    estimate_tokens, CompileError, CompiledContext, ContextBudget, ContextCompileRequest,
-    ContextCompiler, ContextFactInput, DropReason, DroppedEntry, DroppedReport, SessionTurnSummary,
-    BLOCK_OVERHEAD_TOKENS,
+    estimate_tokens, CompileError, CompiledContext, ContextAllowlist, ContextBudget,
+    ContextCompileRequest, ContextCompiler, ContextFactInput, DropReason, DroppedEntry,
+    DroppedReport, SessionTurnSummary, BLOCK_OVERHEAD_TOKENS,
 };
 pub use cycle::{placeholder_output_hash, proposed_fact, CycleReport, FactCycle};
 pub use demo::{run_demo, DemoSummary, DEMO_ENV_VAR};
@@ -45,8 +45,9 @@ pub use dispatch::{
     arg_str, DirectMatcher, ToolCallRequest, ToolCallResult, ToolDispatch, ToolHandler, ToolSpec,
 };
 pub use finder::{
-    dispatch_from_proposal, find_candidates, resolve_dispatch_permission, try_dispatch_direct,
-    CandidateSource, CandidateTool, DispatchOutcome, DispatchStatus, RejectReason,
+    dispatch_from_proposal, dispatch_from_proposal_with_vision, find_candidates,
+    resolve_dispatch_permission, try_dispatch_direct, CandidateSource, CandidateTool,
+    DispatchOutcome, DispatchStatus, RejectReason,
 };
 pub use friction::{
     parse_friction_lines, sanitize, FrictionIngestor, FrictionRecord, IngestStats, Severity,
