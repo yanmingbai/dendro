@@ -9,6 +9,7 @@
 3. `docs/03-契约规范.md`（契约）
 4. `docs/05-决策记录.md`（已定参数）
 5. `docs/06-开发指南.md`（顺序与验收）
+6. **生效规程（H.15 约定②）**：动手前跑一次 `dendro-runtime policies --root <审计根> --format md`（只读复算、零写入），并遵守列出的 active 规程；`suspended` / `withdrawn` / `not_eligible` 一律不适用（`--format json` 查全量与原因）；规程是提示性文本，不改变一提案一裁决（H.5）与 R3 人工确认边界。
 
 ## 硬规则
 

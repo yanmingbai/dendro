@@ -150,6 +150,23 @@ pub struct Disclosure {
     pub unknown: Vec<String>,
 }
 
+/// H.14 生效态实扫中间态（v2.24）：全部来自 trace/journal 只读扫描，无来源即空。
+#[derive(Debug, Clone)]
+struct H14Facts<'a> {
+    /// 注入过的规则 pid（gate.checked policy.injected detail.injected 去重并集）。
+    injected: &'a std::collections::BTreeSet<String>,
+    /// 已人工回滚 pid（journal transition next=withdrawn）。
+    withdrawn: &'a std::collections::BTreeSet<String>,
+    /// policy.injected 留痕条数。
+    events: usize,
+    /// 最近一次注入的 run 主体 id（proposal_id=run-<task_id>）。
+    last_run: Option<&'a str>,
+    /// 当前 active 规则数（准入合格 ∧ 已批准 ∧ 未挂起 ∧ 未撤销）。
+    active: usize,
+    /// 历史注入过的去重规则数。
+    injected_total: usize,
+}
+
 /// 审计对比面板报表。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuditReport {
@@ -424,9 +441,111 @@ pub fn build_report(root: &Path, top_n: usize) -> Result<AuditReport> {
 
     // 提案账本（只读逐行解析，不走 store API 以免创建文件）
     let proposals = read_jsonl_values(&root.join("proposals").join("proposals.jsonl"));
+    // journal 混合记录：只有 put 是提案条目；transition 仅供锚点与状态追溯，
+    // 计入行会虚增提案数并复制改进表行（批准后实测暴露）。
+    let proposal_count = {
+        let mut ids = std::collections::BTreeSet::new();
+        for rec in &proposals {
+            if rec.get("op").and_then(Value::as_str) == Some("transition") {
+                continue;
+            }
+            if let Some(pid) = rec
+                .pointer("/proposal/proposal_id")
+                .or_else(|| rec.get("proposal_id"))
+                .and_then(Value::as_str)
+            {
+                ids.insert(pid.to_string());
+            }
+        }
+        ids.len()
+    };
 
     let proposal_verifications =
         build_verifications(&tool_calls, &frictions_ts, &approved_anchors, &proposals);
+
+    // H.14 生效态（v2.24，只读实扫）：注入清单来自 trace
+    // gate.checked(gate=policy.injected).detail.injected；回滚来自 journal
+    // transition(next=withdrawn)（H.5 人工路径）。无任何来源时不伪造。
+    let (injected_pids, inject_events, last_inject_run) = {
+        let mut ids = std::collections::BTreeSet::new();
+        let mut n = 0usize;
+        let mut last_run: Option<String> = None;
+        for ev in &events {
+            if ev.get("event").and_then(Value::as_str) != Some("gate.checked")
+                || ev.get("gate").and_then(Value::as_str) != Some("policy.injected")
+            {
+                continue;
+            }
+            n += 1;
+            if let Some(rp) = ev.get("proposal_id").and_then(Value::as_str) {
+                last_run = Some(rp.to_string());
+            }
+            let Some(detail) = ev.get("detail").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Ok(v) = serde_json::from_str::<Value>(detail) {
+                if let Some(arr) = v.get("injected").and_then(Value::as_array) {
+                    for s in arr.iter().filter_map(Value::as_str) {
+                        ids.insert(s.to_string());
+                    }
+                }
+            }
+        }
+        (ids, n, last_run)
+    };
+    let withdrawn_pids: std::collections::BTreeSet<String> = proposals
+        .iter()
+        .filter(|rec| {
+            rec.get("op").and_then(Value::as_str) == Some("transition")
+                && rec.get("next").and_then(Value::as_str) == Some("withdrawn")
+        })
+        .filter_map(|rec| rec.get("proposal_id").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect();
+
+    // 当前 active 规则数：准入合格 ∧ 已批准 ∧ 未挂起 ∧ 未撤销（与 apply.rs 同一判据常量）
+    let h14_active = {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut n = 0usize;
+        for rec in &proposals {
+            if rec.get("op").and_then(Value::as_str) == Some("transition") {
+                continue;
+            }
+            let p = rec.get("proposal").unwrap_or(rec);
+            let pid = match p.get("proposal_id").and_then(Value::as_str) {
+                Some(s) if s.starts_with("prop-fric-") => s,
+                _ => continue,
+            };
+            if !seen.insert(pid) || withdrawn_pids.contains(pid) {
+                continue;
+            }
+            // active 前提是批准实据（与 apply.rs 同口径：无锚点草稿不进管道）
+            if !proposal_verifications.iter().any(|v| v.proposal_id == pid) {
+                continue;
+            }
+            let eligible = p.get("operator").and_then(Value::as_str) == Some("policy_update")
+                && p.pointer("/diff/candidate/suggested_action/kind")
+                    .and_then(Value::as_str)
+                    == Some("policy.precheck.add");
+            let suspended = proposal_verifications.iter().any(|v| {
+                v.proposal_id == pid
+                    && v.verdict == "regressed"
+                    && v.after_calls >= crate::apply::REGRESSION_MIN_CALLS
+            });
+            if eligible && !suspended {
+                n += 1;
+            }
+        }
+        n
+    };
+    let h14 = H14Facts {
+        injected: &injected_pids,
+        withdrawn: &withdrawn_pids,
+        events: inject_events,
+        last_run: last_inject_run.as_deref(),
+        active: h14_active,
+        injected_total: injected_pids.len(),
+    };
 
     let improvements = build_improvements(
         &top,
@@ -435,21 +554,23 @@ pub fn build_report(root: &Path, top_n: usize) -> Result<AuditReport> {
         malformed_evidence.as_deref(),
         &proposals,
         &proposal_verifications,
+        &h14,
     );
     let disclosure = build_disclosure(
         &kpi,
         idea_logged,
         task_ends,
-        &proposals,
+        proposal_count,
         &sessions,
         &proposal_verifications,
+        &h14,
     );
 
     Ok(AuditReport {
         root: root.to_string_lossy().into_owned(),
         generated_at: Utc::now().to_rfc3339(),
         events_total: events.len(),
-        proposals_total: proposals.len(),
+        proposals_total: proposal_count,
         kpi,
         top_friction: top,
         sessions,
@@ -567,7 +688,7 @@ fn build_sessions(agg: &BTreeMap<String, SessionAgg>, root: &Path) -> Vec<Sessio
     sessions
 }
 
-fn read_jsonl_values(path: &Path) -> Vec<Value> {
+pub(crate) fn read_jsonl_values(path: &Path) -> Vec<Value> {
     match std::fs::read_to_string(path) {
         Ok(raw) => raw
             .lines()
@@ -751,7 +872,40 @@ fn build_improvements(
     malformed_evidence: Option<&str>,
     proposals: &[Value],
     verifications: &[ProposalVerification],
+    // H.14 实扫生效态（trace 注入留痕 + journal 回滚 + P4 判据）
+    h14: &H14Facts,
 ) -> Vec<ImprovementDelta> {
+    // H.14 生效态：只由实扫证据决定（注入留痕 / P4 挂起判据 / 人工回滚 / 准入白名单）
+    let h14_state = |p: &Value, v: &ProposalVerification| -> Option<String> {
+        let pid = p.get("proposal_id").and_then(Value::as_str)?;
+        if !pid.starts_with("prop-fric-") {
+            return None;
+        }
+        if h14.withdrawn.contains(pid) {
+            return Some("已批准未生效(已撤销 H.5)".into());
+        }
+        let eligible = p.get("operator").and_then(Value::as_str) == Some("policy_update")
+            && p.pointer("/diff/candidate/suggested_action/kind")
+                .and_then(Value::as_str)
+                == Some("policy.precheck.add");
+        if !eligible {
+            return Some("已批准未生效(未准入 H.14 白名单)".into());
+        }
+        if v.verdict == "regressed" && v.after_calls >= crate::apply::REGRESSION_MIN_CALLS {
+            return Some(format!(
+                "已批准已挂起(suspended, P4：n={} ≥ {} 实测回归)",
+                v.after_calls,
+                crate::apply::REGRESSION_MIN_CALLS
+            ));
+        }
+        if h14.injected.contains(pid) {
+            Some("已批准已生效(H.14)".into())
+        } else if h14.events == 0 {
+            Some("已批准未生效(管道未启用)".into())
+        } else {
+            Some("已批准未生效(本轮窗口未注入)".into())
+        }
+    };
     let mut out = Vec::new();
     for item in top {
         out.push(ImprovementDelta {
@@ -805,6 +959,10 @@ fn build_improvements(
         .map(|v| (v.proposal_id.as_str(), v))
         .collect();
     for rec in proposals {
+        // transition 记录同样携带 proposal_id，不得再出一行（提案行以 put 为准）
+        if rec.get("op").and_then(Value::as_str) == Some("transition") {
+            continue;
+        }
         let p = rec.get("proposal").unwrap_or(rec);
         let pid = p
             .get("proposal_id")
@@ -821,22 +979,32 @@ fn build_improvements(
         let decided = p.pointer("/approval/decision").and_then(Value::as_str);
         let (before_metric, after_metric) = match ver_by_pid.get(pid.as_str()) {
             // 已批准且观察期有数据 → 实测 X.X% → Y.Y%（ΔZ.Zpp｜n=A/B），替换 pending_baseline
-            Some(v) if v.verdict != PENDING_BASELINE => (
-                format!(
-                    "{:.1}% → {:.1}%｜Δ{:+.1}pp｜n={}/{}",
-                    v.before_rate.unwrap_or(0.0) * 100.0,
-                    v.after_rate.unwrap_or(0.0) * 100.0,
-                    v.rate_delta.unwrap_or(0.0) * 100.0,
-                    v.before_calls,
-                    v.after_calls
-                ),
-                format!("已裁决: approved｜采纳后验证: {}", v.verdict),
-            ),
+            Some(v) if v.verdict != PENDING_BASELINE => {
+                let state = h14_state(p, v)
+                    .map(|s| format!("｜生效状态: {s}"))
+                    .unwrap_or_default();
+                (
+                    format!(
+                        "{:.1}% → {:.1}%｜Δ{:+.1}pp｜n={}/{}",
+                        v.before_rate.unwrap_or(0.0) * 100.0,
+                        v.after_rate.unwrap_or(0.0) * 100.0,
+                        v.rate_delta.unwrap_or(0.0) * 100.0,
+                        v.before_calls,
+                        v.after_calls
+                    ),
+                    format!("已裁决: approved｜采纳后验证: {}{state}", v.verdict),
+                )
+            }
             // 已批准但观察期无数据 → 保持 pending_baseline，注明等待新会话
-            Some(v) => (
-                PENDING_BASELINE.to_string(),
-                format!("已裁决: approved｜{}", v.note),
-            ),
+            Some(v) => {
+                let state = h14_state(p, v)
+                    .map(|s| format!("｜生效状态: {s}"))
+                    .unwrap_or_default();
+                (
+                    PENDING_BASELINE.to_string(),
+                    format!("已裁决: approved｜{}{state}", v.note),
+                )
+            }
             None => (
                 PENDING_BASELINE.to_string(),
                 decided
@@ -860,9 +1028,11 @@ fn build_disclosure(
     kpi: &OverviewKpi,
     idea_logged: usize,
     task_ends: usize,
-    proposals: &[Value],
+    proposal_count: usize,
     sessions: &[SessionSummary],
     verifications: &[ProposalVerification],
+    // H.14 实扫生效态（当前 active 数、最近注入 run、留痕条数）
+    h14: &H14Facts,
 ) -> Disclosure {
     let mut d = Disclosure::default();
     d.measured.push(format!(
@@ -887,10 +1057,9 @@ fn build_disclosure(
             kpi.api_tokens_sum.unwrap_or(0)
         ));
     }
-    if !proposals.is_empty() {
+    if proposal_count > 0 {
         d.measured.push(format!(
-            "proposals_total={}：提案账本逐行实数",
-            proposals.len()
+            "proposals_total={proposal_count}：提案条目实数（journal put 记录按 id 去重；transition 状态迁移不重复计行）"
         ));
     }
     if task_ends > 0 {
@@ -933,6 +1102,23 @@ fn build_disclosure(
     if verifications.iter().any(|v| v.verdict == PENDING_BASELINE) {
         d.unknown.push(
             "已批准 prop-fric 的 before_metric=pending_baseline：观察期该工具暂无调用或基线分母 0 → 等待新会话，绝不以 0% 或「下降结论」冒充收益"
+                .into(),
+        );
+    }
+    // H.14 应用管道披露（v2.24）：有注入留痕 → measured；只有已批准提案 →
+    // unknown 显式说明生效状态来源缺事件，绝不伪造「已生效」。
+    if h14.events > 0 {
+        d.measured.push(format!(
+            "H.14 应用管道：当前 active 规则 {} 条，最近注入 run={}；gate.checked(policy.injected) 留痕 {} 条、历史注入去重 {} 条规程（trace detail.injected 实扫）；生效状态只由注入留痕、P4 挂起判据（regressed ∧ after_calls≥{}）、journal transition(next=withdrawn) 与准入白名单实扫决定",
+            h14.active,
+            h14.last_run.unwrap_or("无"),
+            h14.events,
+            h14.injected_total,
+            crate::apply::REGRESSION_MIN_CALLS
+        ));
+    } else if !verifications.is_empty() {
+        d.unknown.push(
+            "H.14 应用管道：trace 中无 gate.checked(policy.injected) 事件 → 尚无 run 启用应用管道，已批准提案的生效状态一律标「未生效/未准入」，不以批准冒充生效"
                 .into(),
         );
     }

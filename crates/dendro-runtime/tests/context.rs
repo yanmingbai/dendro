@@ -71,6 +71,7 @@ fn request(facts: Vec<ContextFactInput>) -> ContextCompileRequest {
         user_input: "把下载目录里的照片按日期重命名".into(),
         facts,
         candidates: vec![],
+        policy_rules: vec![],
         recent_turns: vec![],
         budget: budget(4000),
     }

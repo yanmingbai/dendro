@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use chrono::Utc;
 use dendro_proto::{
-    Blame, Confidence, ErrorData, EventKind, FactStatus, FailureClass, StepActData,
+    Blame, Confidence, ErrorData, EventKind, FactStatus, FailureClass, GateEventData, StepActData,
     StepObserveData, StepStatus, TaskEndData, TaskSource, TaskStartData, TaskStatus, UserFeedback,
     WorkspaceSnapshot,
 };
@@ -23,7 +23,7 @@ use crate::budget::BudgetLimits;
 use crate::compute::ComputeBackend;
 use crate::context::{
     CompileError, CompiledContext, ContextBudget, ContextCompileRequest, ContextCompiler,
-    ContextFactInput, SessionTurnSummary,
+    ContextFactInput, PolicyRuleInput, SessionTurnSummary,
 };
 use crate::dispatch::{ToolCallResult, ToolDispatch};
 use crate::envelope::{
@@ -65,6 +65,8 @@ pub struct RunOptions {
     pub turns: Vec<SessionTurnSummary>,
     pub system_contract: String,
     pub output_schema_hint: String,
+    /// H.14：是否把已批生效规程注入编译上下文（`run --no-apply` 置 false 复现旧行为）。
+    pub apply_policies: bool,
 }
 
 impl Default for RunOptions {
@@ -79,6 +81,7 @@ impl Default for RunOptions {
             turns: vec![],
             system_contract: DEFAULT_SYSTEM_CONTRACT.into(),
             output_schema_hint: DEFAULT_OUTPUT_SCHEMA_HINT.into(),
+            apply_policies: true,
         }
     }
 }
@@ -345,6 +348,37 @@ fn run_once_inner(
         .into_iter()
         .map(|s| format!("{}: {}", s.tool_id, s.summary))
         .collect();
+    // H.14：已批生效规程投影（--no-apply 关闭；投影失败按无规程，绝不打断主循环）。
+    // 同时补 P4/H.5 状态迁移留痕（policy.suspended / policy.withdrawn，trace 幂等）。
+    let mut policy_rules: Vec<PolicyRuleInput> = Vec::new();
+    if opts.apply_policies {
+        if let Ok(proj) = crate::apply::active_policy_rules(root) {
+            policy_rules = proj
+                .rules
+                .iter()
+                .filter(|r| r.status == "active")
+                .map(|r| PolicyRuleInput {
+                    proposal_id: r.proposal_id.clone(),
+                    tool: r.tool.clone(),
+                    error_code: r.error_code.clone(),
+                    detail: r.detail.clone(),
+                })
+                .collect();
+            let trace_raw = std::fs::read_to_string(root.join("trace.jsonl")).unwrap_or_default();
+            for (gate, pid) in crate::apply::missing_transition_marks(&proj, &trace_raw) {
+                ids.push(sink.append(
+                    subject,
+                    "gate.checked",
+                    EventKind::Gate(GateEventData {
+                        gate: gate.into(),
+                        proposal_id: subject.to_string(),
+                        pass: true,
+                        detail: Some(json!({ "pid": pid }).to_string()),
+                    }),
+                )?);
+            }
+        }
+    }
     let req = ContextCompileRequest {
         system_contract: opts.system_contract.clone(),
         output_schema_hint: opts.output_schema_hint.clone(),
@@ -352,6 +386,7 @@ fn run_once_inner(
         user_input: input.to_string(),
         facts: fact_inputs,
         candidates,
+        policy_rules,
         recent_turns: opts.turns.clone(),
         budget: ContextBudget {
             max_input_tokens: opts.max_input_tokens,
@@ -388,6 +423,20 @@ fn run_once_inner(
             return Err(RunError::P0ExceedsBudget { required, limit });
         }
     };
+    // H.14 注入留痕：每次 run 至多一条 gate.checked（gate=policy.injected），
+    // detail 记录本轮实际注入的规则 id 清单；未注入 → 不留痕。
+    if !compiled.included_policy_ids.is_empty() {
+        ids.push(sink.append(
+            subject,
+            "gate.checked",
+            EventKind::Gate(GateEventData {
+                gate: "policy.injected".into(),
+                proposal_id: subject.to_string(),
+                pass: true,
+                detail: Some(json!({ "injected": compiled.included_policy_ids }).to_string()),
+            }),
+        )?);
+    }
     let dropped_summary = format!("dropped={:?}", compiled.dropped_report.counts_by_layer);
     if opts.dry_run {
         finish(

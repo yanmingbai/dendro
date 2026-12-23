@@ -8,6 +8,7 @@
 //! 后续扩展（世界模型 / 预演）并入时以本 crate 为基础。
 
 pub mod abort;
+pub mod apply;
 pub mod artifact;
 pub mod bridge;
 pub mod budget;
@@ -31,6 +32,7 @@ pub mod slicer;
 pub mod step;
 pub mod tiering;
 pub mod tools_import;
+pub mod tools_scan;
 mod trace_sink;
 
 pub use abort::{AbortHandle, Aborted};
@@ -95,5 +97,8 @@ pub use tiering::{
     TierTransition, WindowStat,
 };
 pub use tools_import::{adapt_entry, import_json, ImportStats, RejectedEntry};
-// H.6：委派留痕参数需要跨 crate 构造 TraceSink，升为公开 API。
+pub use tools_scan::{
+    load_prefs_meta, make_tool_id, render_projection_md, sanitize_tool_name, scan_host,
+    set_tool_purpose, upsert_scanned, MissingEntry, PrefsMeta, ScanReport, ScanUpsert,
+}; // H.6：委派留痕参数需要跨 crate 构造 TraceSink，升为公开 API。
 pub use trace_sink::TraceSink;

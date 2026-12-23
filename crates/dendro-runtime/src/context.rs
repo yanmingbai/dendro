@@ -64,6 +64,16 @@ pub struct ContextFactInput {
     pub updated_at_ms: u64,
 }
 
+/// H.14 生效规程单条输入（docs/03 v2.24）：由 `apply::policy_projection`
+/// 从提案账本确定性投影而来，本结构只是瞬时值，不是新的权威对象。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyRuleInput {
+    pub proposal_id: String,
+    pub tool: String,
+    pub error_code: String,
+    pub detail: String,
+}
+
 /// 编译请求（各输入清单的顺序不影响输出——全部内部重排）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextCompileRequest {
@@ -73,6 +83,8 @@ pub struct ContextCompileRequest {
     pub user_input: String,
     pub facts: Vec<ContextFactInput>,
     pub candidates: Vec<CandidateTool>,
+    /// H.14 已批且 `status=active` 的规程规则（装载顺序内部按 proposal_id 升序重排）。
+    pub policy_rules: Vec<PolicyRuleInput>,
     /// 约定按时间正序（旧 → 新）提供；装载从最新端开始。
     pub recent_turns: Vec<SessionTurnSummary>,
     pub budget: ContextBudget,
@@ -141,6 +153,8 @@ pub struct CompiledContext {
     pub included_fact_ids: Vec<String>,
     /// 供 `dispatch_from_proposal` 核验（发现 ≠ 执行的编译侧镜像）。
     pub included_tool_ids: Vec<String>,
+    /// H.14：实际注入上下文的规程规则 proposal_id（gate.checked 留痕据此写）。
+    pub included_policy_ids: Vec<String>,
     pub included_turn_ids: Vec<String>,
     pub dropped_report: DroppedReport,
 }
@@ -252,6 +266,15 @@ fn turn_block(t: &SessionTurnSummary) -> String {
         line.push_str(&format!(" | digest: {digest}"));
     }
     line
+}
+
+pub const POLICY_BLOCK_HEADER: &str = "## 生效规程（H.14，已批 M 层政策）";
+
+pub fn policy_block(r: &PolicyRuleInput) -> String {
+    format!(
+        "- [{}] tool={} × {}：{}",
+        r.proposal_id, r.tool, r.error_code, r.detail
+    )
 }
 
 /// 确定性上下文编译器：P0 硬失败 → P1 事实（依赖闭包整组进退）→ P2 工具 → P3 轮次摘要，
@@ -456,6 +479,28 @@ impl ContextCompiler {
             included_tools.push(c.tool_id.clone());
         }
 
+        // ---- P2.5：H.14 已批规程（Semi-Static，proposal_id 升序整条进退）----
+        let mut policies: Vec<&PolicyRuleInput> = req.policy_rules.iter().collect();
+        policies.sort_by(|a, b| a.proposal_id.cmp(&b.proposal_id));
+        let mut included_policies: Vec<String> = Vec::new();
+        for r in policies {
+            if included_policies.contains(&r.proposal_id) {
+                continue; // 同 proposal_id 只注入一次
+            }
+            let cost = block_cost(&policy_block(r));
+            if used + cost > limit {
+                dropped.push(
+                    &mut drop_keys,
+                    "policies",
+                    &r.proposal_id,
+                    DropReason::BudgetExceeded,
+                );
+                continue;
+            }
+            used += cost;
+            included_policies.push(r.proposal_id.clone());
+        }
+
         // ---- P3：轮次摘要（最新 → 最旧装载，展示按时间正序）--------------
         let mut included_turns: BTreeSet<usize> = BTreeSet::new();
         let mut loaded = 0usize;
@@ -512,6 +557,16 @@ impl ContextCompiler {
             }
         }
         out.push('\n');
+        if !included_policies.is_empty() {
+            out.push_str(POLICY_BLOCK_HEADER);
+            out.push('\n');
+            for id in &included_policies {
+                if let Some(r) = req.policy_rules.iter().find(|r| &r.proposal_id == id) {
+                    out.push_str(&format!("{}\n", policy_block(r)));
+                }
+            }
+            out.push('\n');
+        }
         out.push_str("## 近期轮次摘要（时间正序）\n");
         for i in &included_turns {
             out.push_str(&format!("{}\n", turn_block(&req.recent_turns[*i])));
@@ -527,6 +582,7 @@ impl ContextCompiler {
             estimated_tokens: used,
             included_fact_ids,
             included_tool_ids: included_tools,
+            included_policy_ids: included_policies,
             included_turn_ids: turn_ids,
             dropped_report: dropped,
         })

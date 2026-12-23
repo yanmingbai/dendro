@@ -60,7 +60,7 @@ Qoder（及同类 Agent 宿主）已经把「工具选择与执行」做得足�
 | 模块 | 冻结范围 | 说明 |
 |---|---|---|
 | `finder.rs` / `dispatch.rs`（ToolFinder / ToolDispatch） | 既有三算子（math.eval / text.sha256 / time.diff）与打分规则不再扩充；**不再新增内置工具** | 基础工具选型已证明是宿主强项（§1 第一轮 9/9）；保留原因 = H.8 主循环的零 token 直通与 fail-closed 执行闸仍依赖它 |
-| `bridge.rs` + `tools-import`（45 条只读静态桥接） | 清单可随 prefctl 重扫**更新数据**，但桥接机制与打分口径冻结 | 数据刷新不算功能扩张；机制层不再加规则 |
+| `bridge.rs` + `tools-import`（45 条只读静态桥接） | 清单可随 prefctl 重扫**更新数据**，但桥接机制与打分口径冻结 | 数据刷新不算功能扩张；机制层不再加规则。v2.26 起数据刷新改由 G.1 `tools-scan` 直写 store（`tools-import` 冻结为一次性导入），桥接与打分口径仍冻结 |
 | Prompt 层「防幻觉说教」 | `DEFAULT_SYSTEM_CONTRACT` 等提示词中的劝导性文本冻结，不再加码 | 实证路线 = 硬闸门（视野白名单/幻觉拦截）而非说教；说教文本只保留最小行为框架 |
 
 ### 5.2 核心演进区（持续投入）

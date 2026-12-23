@@ -56,6 +56,7 @@ fn main() {
                 executable: false,
             },
         ],
+        policy_rules: vec![],
         recent_turns: vec![SessionTurnSummary {
             turn_id: "turn-9".into(),
             intent_short: "列举下载目录".into(),

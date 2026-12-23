@@ -4,15 +4,23 @@
 //! dendro-runtime probe --root <dir> --fact <id> [--allow-cmd <prog>]...
 //!                       [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]
 //! dendro-runtime run --input "<task>" [--root <dir>] [--max-input-tokens <n>] [--top-k <k>]
-//!                    [--dry-run] [--live] [--max-tokens <n>] [--max-calls <n>] [--envelope]
+//!                    [--dry-run] [--live] [--max-tokens <n>] [--max-calls <n>] [--envelope] [--no-apply]
 //! dendro-runtime ingest-qoder --root <dir> --input <path/to/session.jsonl> [--dry-run]
 //! dendro-runtime report --root <dir> [--format json|md|html] [--output <path>]
 //! dendro-runtime propose-from-friction --root <dir> [--min-count 5] [--top-n 5] [--dry-run]
 //! dendro-runtime demo-loop [--root <dir>]
 //! dendro-runtime tools-import --root <dir> --input <path|->
+//! dendro-runtime tools-scan --root <dir> [--prefs <path>] [--projection <path>]
+//! dendro-runtime tools-note --root <dir> --id <id> --purpose <text>
+//! dendro-runtime tools-render --root <dir> --projection <path> [--prefs <path>]
 //! dendro-runtime ingest-friction --root <dir> --input <path|-> ...
 //! dendro-runtime review --root <dir> [--auto-decision approve|reject] [--reviewer <name>]
+//! dendro-runtime policies --root <dir> [--format json|md] [--max-lines <n>] [--emit-cache <path>]
 //! ```
+//!
+//! policies：`--format json` = 全量审计投影（含 status / not_eligible 原因）；
+//! `--format md` = H.15 注入渲染（仅 active，行格式同 H.14 编译块，`--max-lines` 整条截断，默认 40）；
+//! `--emit-cache <path>` 写出当次注入文本供外部执行体 `cat`（派生缓存，投影永不回读；默认零文件写入）。
 //!
 //! probe 的退出码：0 = Passed，1 = Failed，2 = Error / 拦截 / 存储错误。
 
@@ -37,12 +45,16 @@ fn main() -> ExitCode {
         Some("propose-from-friction") => propose_from_friction_cmd(&args[1..]),
         Some("demo-loop") => demo_cmd(&args[1..]),
         Some("tools-import") => tools_import_cmd(&args[1..]),
+        Some("tools-scan") => tools_scan_cmd(&args[1..]),
+        Some("tools-note") => tools_note_cmd(&args[1..]),
+        Some("tools-render") => tools_render_cmd(&args[1..]),
         Some("self-model") => self_model_cmd(&args[1..]),
         Some("ingest-friction") => ingest_friction_cmd(&args[1..]),
         Some("review") => review_cmd(&args[1..]),
+        Some("policies") => policies_cmd(&args[1..]),
         _ => {
             eprintln!(
-                "用法:\n  dendro-runtime probe --root <dir> --fact <id> [--allow-cmd <prog>]... [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]\n  dendro-runtime run --input \"<task>\" [--root <dir>] [--max-input-tokens <n>] [--top-k <k>] [--dry-run] [--live] [--max-tokens <n>] [--max-calls <n>] [--envelope]\n  dendro-runtime ingest-qoder --root <dir> --input <path/to/session.jsonl> [--dry-run]\n  dendro-runtime report --root <dir> [--format json|md|html] [--output <path>]\n  dendro-runtime propose-from-friction --root <dir> [--min-count 5] [--top-n 5] [--dry-run]\n  dendro-runtime demo-loop [--root <dir>]\n  dendro-runtime tools-import --root <dir> --input <path|->\n  dendro-runtime self-model --root <dir> --window <label>\n  dendro-runtime ingest-friction --root <dir> --input <path|-> [--limit <n>] [--backend mock|dashscope] [--token-budget <n>] [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]\n  dendro-runtime review --root <dir> [--auto-decision approve|reject] [--reviewer <name>]"
+                "用法:\n  dendro-runtime probe --root <dir> --fact <id> [--allow-cmd <prog>]... [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]\n  dendro-runtime run --input \"<task>\" [--root <dir>] [--max-input-tokens <n>] [--top-k <k>] [--dry-run] [--live] [--max-tokens <n>] [--max-calls <n>] [--envelope] [--no-apply]\n  dendro-runtime ingest-qoder --root <dir> --input <path/to/session.jsonl> [--dry-run]\n  dendro-runtime report --root <dir> [--format json|md|html] [--output <path>]\n  dendro-runtime propose-from-friction --root <dir> [--min-count 5] [--top-n 5] [--dry-run]\n  dendro-runtime demo-loop [--root <dir>]\n  dendro-runtime tools-import --root <dir> --input <path|->\n  dendro-runtime tools-scan --root <dir> [--prefs <path>] [--projection <path>]\n  dendro-runtime tools-note --root <dir> --id <id> --purpose <text>\n  dendro-runtime tools-render --root <dir> --projection <path> [--prefs <path>]\n  dendro-runtime self-model --root <dir> --window <label>\n  dendro-runtime ingest-friction --root <dir> --input <path|-> [--limit <n>] [--backend mock|dashscope] [--token-budget <n>] [--max-steps <n>] [--max-wall-ms <n>] [--max-tokens <n>] [--max-calls <n>]\n  dendro-runtime review --root <dir> [--auto-decision approve|reject] [--reviewer <name>]\n  dendro-runtime policies --root <dir> [--format json|md] [--max-lines <n>] [--emit-cache <path>]"
             );
             ExitCode::from(2)
         }
@@ -158,6 +170,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
             .and_then(|v| v.parse().ok())
             .unwrap_or(8),
         dry_run,
+        apply_policies: !args.iter().any(|a| a == "--no-apply"),
         ..Default::default()
     };
     // --live 受预算硬上限保护：默认 1 次调用 / 4000 tokens（K3 熔断，不透支）
@@ -380,6 +393,73 @@ fn ingest_qoder_cmd(args: &[String]) -> ExitCode {
     );
     if !dry_run {
         println!("trace: {}", ingestor.trace_path().display());
+    }
+    ExitCode::SUCCESS
+}
+
+/// H.14 生效规程投影（只读，不写 <root> 内任何账本）。
+fn policies_cmd(args: &[String]) -> ExitCode {
+    let Some(root) = parse_flag(args, "--root") else {
+        eprintln!("缺少 --root <dir>");
+        return ExitCode::from(2);
+    };
+    let format = parse_flag(args, "--format").unwrap_or_else(|| "md".into());
+    let max_lines = match parse_flag(args, "--max-lines") {
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) if n > 0 => n,
+            _ => {
+                eprintln!("--max-lines 需为正整数，收到: {v}");
+                return ExitCode::from(2);
+            }
+        },
+        None => dendro_runtime::apply::DEFAULT_MAX_LINES,
+    };
+    let proj = match dendro_runtime::apply::active_policy_rules(std::path::Path::new(&root)) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("投影失败: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    // H.15 派生缓存：只在显式 --emit-cache 时写该文件，内容为当次注入渲染；
+    // 投影永不回读缓存（防自摄入），失败路径不写（绝不伪造规程）。
+    if let Some(cache) = parse_flag(args, "--emit-cache") {
+        let text = dendro_runtime::apply::injection_text(&proj, max_lines);
+        if let Err(e) = std::fs::write(&cache, &text) {
+            eprintln!("缓存写出失败: {e}");
+            return ExitCode::from(2);
+        }
+        let n = proj.rules.iter().filter(|r| r.status == "active").count();
+        println!(
+            "缓存已写出: {cache}（active {n} 条，注入文本 {} 字节，上限 {max_lines} 行）",
+            text.len()
+        );
+        return ExitCode::SUCCESS;
+    }
+    match format.as_str() {
+        "json" => println!(
+            "{}",
+            serde_json::to_string_pretty(&proj)
+                .unwrap_or_else(|e| format!("{{\"render_error\": \"{e}\"}}"))
+        ),
+        "md" => {
+            // H.15 约定：`--format md` = 注入渲染（仅 active、行格式同 H.14 编译块、
+            // 受 --max-lines 整条截断）；全量审计（含 status / not_eligible）走 `--format json`。
+            let text = dendro_runtime::apply::injection_text(&proj, max_lines);
+            if text.is_empty() {
+                println!("（无生效规程：active 为空——注入文本为空，绝不伪造规程）");
+            } else {
+                print!("{text}");
+            }
+            println!(
+                "\n口径：H.15 注入渲染（root={root}，仅 active，上限 {max_lines} 行）；全量审计用 `--format json`；挂起判据 after_calls≥{}；本命令只读，默认零文件写入。",
+                dendro_runtime::apply::REGRESSION_MIN_CALLS
+            );
+        }
+        other => {
+            eprintln!("未知 --format {other}（可选 json / md）");
+            return ExitCode::from(2);
+        }
     }
     ExitCode::SUCCESS
 }
@@ -616,6 +696,193 @@ fn tools_import_cmd(args: &[String]) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn tools_scan_cmd(args: &[String]) -> ExitCode {
+    let Some(root) = parse_flag(args, "--root") else {
+        eprintln!("缺少 --root <dir>");
+        return ExitCode::from(2);
+    };
+    let root_path = PathBuf::from(&root);
+    let prefs_path = match parse_flag(args, "--prefs") {
+        Some(p) => Some(PathBuf::from(p)),
+        None => std::env::var("HOME")
+            .map(|h| PathBuf::from(h).join(".qoder-cn/prefs/prefs.toml"))
+            .ok()
+            .filter(|p| p.exists()),
+    };
+    let meta = match prefs_path {
+        Some(path) => match dendro_runtime::load_prefs_meta(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => dendro_runtime::PrefsMeta::default(),
+    };
+    let registry_path = root_path.join("tools.json");
+    let mut registry = match dendro_store::ToolRegistry::open(&registry_path) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("打开工具登记表失败: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let now = chrono::Utc::now();
+    let report = dendro_runtime::scan_host(&meta, now);
+    let stats =
+        match dendro_runtime::upsert_scanned(&mut registry, &report.entries, &report.missing) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("写入工具登记表失败: {e}");
+                return ExitCode::from(2);
+            }
+        };
+    println!(
+        "扫描统计: scanned={} added={} updated={} duplicate={} rejected={} unannotated={} missing={}",
+        report.entries.len(),
+        stats.added,
+        stats.updated,
+        stats.duplicate,
+        stats.rejected.len(),
+        registry
+            .list()
+            .iter()
+            .filter(|e| {
+                e.purpose.is_none() && e.provider != "flatpak" && e.provider != "opt"
+            })
+            .count(),
+        stats.missing.len()
+    );
+    for r in &stats.rejected {
+        println!(
+            "  rejected[{}] {}: {}",
+            r.index,
+            r.id.as_deref().unwrap_or("<无 id>"),
+            r.reason
+        );
+    }
+    for m in &stats.missing {
+        println!("  已消失: {} ({})", m.name, m.id);
+    }
+    for e in registry.list() {
+        if e.purpose.is_none() && e.provider != "flatpak" && e.provider != "opt" {
+            println!("  待注释: {} ({})", e.id, e.path);
+        }
+    }
+    println!(
+        "登记表: {}（共 {} 条）",
+        registry_path.display(),
+        registry.len()
+    );
+
+    if let Some(proj) = parse_flag(args, "--projection") {
+        let md =
+            dendro_runtime::render_projection_md(&registry, &meta, &stats.missing, now, &root_path);
+        let path = PathBuf::from(&proj);
+        if let Some(dir) = path.parent() {
+            if !dir.as_os_str().is_empty() {
+                if let Err(e) = std::fs::create_dir_all(dir) {
+                    eprintln!("创建投影目录失败: {e}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        if let Err(e) = std::fs::write(&path, md) {
+            eprintln!("写入投影失败: {e}");
+            return ExitCode::from(2);
+        }
+        println!("投影: {}（{} 条）", path.display(), registry.len());
+    }
+    ExitCode::SUCCESS
+}
+
+fn tools_note_cmd(args: &[String]) -> ExitCode {
+    let Some(root) = parse_flag(args, "--root") else {
+        eprintln!("缺少 --root <dir>");
+        return ExitCode::from(2);
+    };
+    let Some(id) = parse_flag(args, "--id") else {
+        eprintln!("缺少 --id <id>");
+        return ExitCode::from(2);
+    };
+    let Some(purpose) = parse_flag(args, "--purpose") else {
+        eprintln!("缺少 --purpose <text>");
+        return ExitCode::from(2);
+    };
+    let registry_path = PathBuf::from(&root).join("tools.json");
+    let mut registry = match dendro_store::ToolRegistry::open(&registry_path) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("打开工具登记表失败: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match dendro_runtime::set_tool_purpose(&mut registry, &id, &purpose) {
+        Ok(outcome) => {
+            println!("已写入用途: {id} = {purpose}（{outcome:?}）");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("写入用途失败: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn tools_render_cmd(args: &[String]) -> ExitCode {
+    let Some(root) = parse_flag(args, "--root") else {
+        eprintln!("缺少 --root <dir>");
+        return ExitCode::from(2);
+    };
+    let Some(proj) = parse_flag(args, "--projection") else {
+        eprintln!("缺少 --projection <path>");
+        return ExitCode::from(2);
+    };
+    let root_path = PathBuf::from(&root);
+    let prefs_path = match parse_flag(args, "--prefs") {
+        Some(p) => Some(PathBuf::from(p)),
+        None => std::env::var("HOME")
+            .map(|h| PathBuf::from(h).join(".qoder-cn/prefs/prefs.toml"))
+            .ok()
+            .filter(|p| p.exists()),
+    };
+    let meta = match prefs_path {
+        Some(path) => match dendro_runtime::load_prefs_meta(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => dendro_runtime::PrefsMeta::default(),
+    };
+    let registry_path = root_path.join("tools.json");
+    let registry = match dendro_store::ToolRegistry::open(&registry_path) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("打开工具登记表失败: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let md =
+        dendro_runtime::render_projection_md(&registry, &meta, &[], chrono::Utc::now(), &root_path);
+    let path = PathBuf::from(&proj);
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            if let Err(e) = std::fs::create_dir_all(dir) {
+                eprintln!("创建投影目录失败: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    if let Err(e) = std::fs::write(&path, md) {
+        eprintln!("写入投影失败: {e}");
+        return ExitCode::from(2);
+    }
+    println!("投影: {}（{} 条）", path.display(), registry.len());
+    ExitCode::SUCCESS
 }
 
 fn self_model_cmd(args: &[String]) -> ExitCode {

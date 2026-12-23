@@ -830,3 +830,58 @@ fn approved_prop_fric_reconciles_measured_before_after() {
     assert_eq!(draft.before_metric, PENDING_BASELINE);
     assert_eq!(draft.after_metric, "待人工裁决");
 }
+
+#[test]
+fn transition_records_do_not_double_count_proposals() {
+    let dir = tempdir().unwrap();
+    let mut sink = TraceSink::open(dir.path().join("trace.jsonl"), "verify-dedup").unwrap();
+    let t0 = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let t1 = Utc.with_ymd_and_hms(2026, 1, 2, 0, 0, 0).unwrap();
+    sink.append_at("b0", "step.act", t0, step_act("q-b0", "qoder", "Bash"))
+        .unwrap();
+    sink.append_at(
+        "bf0",
+        "friction.detected",
+        t0,
+        friction("Bash", "QODER_NONZERO_EXIT"),
+    )
+    .unwrap();
+    sink.append_at(
+        "prop-fric-deadbeef",
+        "proposal",
+        t1,
+        EventKind::Proposal(ProposalEventData {
+            proposal_id: "prop-fric-deadbeef".into(),
+            target_ref: "policy:prop-fric-deadbeef".into(),
+            stage: Some(ProposalStage::Approved),
+            detail: None,
+        }),
+    )
+    .unwrap();
+    drop(sink);
+    write_fric_proposals(dir.path());
+    // 批准后 journal 追加 transition 记录（状态迁移不是新提案条目）
+    use std::io::Write;
+    let mut journal = std::fs::OpenOptions::new()
+        .append(true)
+        .open(dir.path().join("proposals").join("proposals.jsonl"))
+        .unwrap();
+    for next in ["approved", "applied"] {
+        writeln!(
+            journal,
+            "{{\"op\":\"transition\",\"proposal_id\":\"prop-fric-deadbeef\",\"next\":\"{next}\",\"at\":\"2026-01-02T00:00:00Z\",\"note\":null}}"
+        )
+        .unwrap();
+    }
+    drop(journal);
+
+    let r = build_report(dir.path(), 10).unwrap();
+    assert_eq!(r.proposals_total, 2, "transition 记录不得虚增提案数");
+    assert_eq!(r.proposal_verifications.len(), 1);
+    let rows: Vec<_> = r
+        .improvements
+        .iter()
+        .filter(|i| i.evidence_id == "prop-fric-deadbeef")
+        .collect();
+    assert_eq!(rows.len(), 1, "transition 记录不得复制提案行");
+}
